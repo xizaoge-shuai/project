@@ -5,7 +5,7 @@
 MODEL_TAG="$1"
 MODEL_DIR="$2"
 ROOT="/root/pce_reasoning_project/project"
-PYTHON_BIN="\${PYTHON_BIN:-python}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
 
 if [ -z "$MODEL_TAG" ] || [ -z "$MODEL_DIR" ]; then
     echo "Usage: bash scripts/wait_and_run_baselines.sh MODEL_TAG MODEL_DIR"
@@ -109,7 +109,7 @@ PY
         echo "[$(date '+%F %T')] MODEL=$MODEL_STATUS | DATA=$DATA_STATUS"
 
         if [[ "$MODEL_STATUS" == READY:* ]] && [[ "$DATA_STATUS" == "READY" ]]; then
-            CURRENT_SIZE="\${MODEL_STATUS#READY:}"
+            CURRENT_SIZE="${MODEL_STATUS#READY:}"
             if [ "$CURRENT_SIZE" = "$PREVIOUS_SIZE" ]; then
                 STABLE_COUNT=$((STABLE_COUNT + 1))
             else
@@ -131,7 +131,7 @@ PY
     export MODEL_PATH_OVERRIDE="$MODEL_DIR"
     export DATASET_SET="all"
     export PYTHONUNBUFFERED=1
-    export PYTHONPATH="$ROOT:\${PYTHONPATH:-}"
+    export PYTHONPATH="$ROOT:${PYTHONPATH:-}"
 
     "$PYTHON_BIN" -u scripts/run_independent_baselines_matrix.py
     RUN_STATUS=$?
