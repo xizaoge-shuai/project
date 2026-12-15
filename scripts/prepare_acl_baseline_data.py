@@ -188,7 +188,7 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print("[MANIFEST]", out)
-    print("[DONE] all five fixed evaluation pools prepared")
+    print("[DONE] all seven evaluation pools prepared")
 
 if __name__ == "__main__":
     main()
