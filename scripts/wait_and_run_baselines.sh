@@ -28,6 +28,8 @@ from pathlib import Path
 root = Path(sys.argv[1])
 if not root.is_dir() or not (root / "config.json").is_file():
     print("WAIT: config.json not ready")
+elif not any((root / name).is_file() for name in ("tokenizer.json", "tokenizer.model", "vocab.json")):
+    print("WAIT: tokenizer files not ready")
 else:
     incomplete = list(root.rglob("*.incomplete"))
     if incomplete:
