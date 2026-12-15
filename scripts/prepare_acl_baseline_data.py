@@ -57,7 +57,7 @@ def main():
     }
 
     print("[DOWNLOAD] GSM8K")
-    ds = load_dataset("openai/gsm8k", "main", split="test")
+    ds = load_dataset("openai/gsm8k", "main", split="test", trust_remote_code=True)
     rows = []
     for i, r in enumerate(ds):
         rows.append({
@@ -132,7 +132,7 @@ def main():
     manifest["files"]["math500"] = write_dataset("math500", rows)
 
     print("[DOWNLOAD] MathQA")
-    ds = load_dataset("allenai/math_qa", split="test")
+    ds = load_dataset("allenai/math_qa", "default", split="test", trust_remote_code=True)
     rows = []
     for i, r in enumerate(ds.select(range(min(500, len(ds))))):
         rows.append({
