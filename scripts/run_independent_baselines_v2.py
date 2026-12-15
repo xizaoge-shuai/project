@@ -233,6 +233,8 @@ def build_prompt(row, dataset, method):
         answer_format = "one option letter (a, b, c, d, or e)"
     elif dataset == "math500":
         answer_format = r"the final mathematical expression inside \boxed{...}"
+    elif dataset.startswith("bbh_"):
+        answer_format = "the exact short answer required by the task"
     else:
         answer_format = "the final numeric answer"
     if method == "direct1":
