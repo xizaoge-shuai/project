@@ -23,6 +23,8 @@ EXPECTED = {
     "asdiv": 2249,
     "math500": 500,
     "mathqa": 500,
+    "bbh_logical5": 100,
+    "bbh_formal": 100,
 }
 DATA_PATHS = {
     "gsm8k": [
@@ -47,6 +49,8 @@ DATA_PATHS = {
         "data/processed/unified/mathqa/test.jsonl",
         "data/processed/unified/model_ablation/mathqa_scope.jsonl",
     ],
+    "bbh_logical5": ["data/processed/unified/bbh_logic/logical_deduction_five_objects.jsonl"],
+    "bbh_formal": ["data/processed/unified/bbh_logic/formal_fallacies.jsonl"],
 }
 
 def read_jsonl(path):
@@ -163,6 +167,8 @@ def normalize_answer(value, dataset):
         return choice_value(value)
     if dataset == "math500":
         return strip_math(value)
+    if dataset.startswith("bbh_"):
+        return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
     return numeric_value(value)
 
 def is_correct(pred, gold, dataset):
