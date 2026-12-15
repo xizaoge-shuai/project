@@ -253,7 +253,7 @@ def build_prompt(row, dataset, method):
 
 def verify_prompt(question, candidate_text, answer):
     return (
-        "You are verifying a math reasoning path.\n\n"
+        "You are verifying a reasoning path.\n\n"
         f"Problem:\n{question}\n\n"
         f"Candidate reasoning:\n{candidate_text[-6000:]}\n\n"
         f"Candidate final answer:\n{answer}\n\n"
