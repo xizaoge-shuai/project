@@ -12,24 +12,10 @@ ROOT = Path("data/processed/unified")
 EXPECTED = {"gsm8k": 1319, "svamp": 300, "asdiv": 2249, "math500": 500, "mathqa": 500, "bbh_logical5": 100, "bbh_formal": 100}
 
 def numeric_answer(value):
-    s = str(value or "").replace(",", "").replace("$", "").strip()
-    if "####" in s:
-        s = s.split("####")[-1].strip()
-    found = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", s)
-    if not found:
-        return ""
-    x = found[-1]
-    if "/" in x:
-        try:
-            a, b = x.split("/", 1)
-            return str(round(float(a) / float(b), 10)).rstrip("0").rstrip(".")
-        except Exception:
-            pass
-    try:
-        v = float(x)
-        return str(int(round(v))) if abs(v - round(v)) < 1e-9 else f"{v:.10f}".rstrip("0").rstrip(".")
-    except Exception:
-        return x
+    s = str(value or "").strip().replace(",", "")
+    s = s.replace("$", "").replace("€", "").replace("£", "").replace("%", "")
+    s = re.sub(r"\s*\([^()]*\)\s*$", "", s).strip()
+    return s if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s) else ""
 
 def write_dataset(name, rows):
     out = ROOT / name / "test.jsonl"
