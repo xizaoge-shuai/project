@@ -340,7 +340,9 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
         for start in range(0, len(pending), chunk_size):
             batch = pending[start:start + chunk_size]
             prompts = [build_prompt(r, dataset, "direct1" if method == "direct1" else "cot") for r in batch]
+            generation_started = time.perf_counter()
             generated = llm.generate(prompts, params)
+            generation_elapsed = time.perf_counter() - generation_started
             records = []
             for row, request_output in zip(batch, generated):
                 candidates = []
@@ -357,14 +359,22 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     })
                 ptrue_values = []
                 ptrue_sources = []
+                verifier_elapsed = 0.0
+                verifier_prompt_tokens = 0
+                verifier_generated_tokens = 0
                 if method == "bon8":
                     vprompts = [verify_prompt(row["question"], c["text"], c["answer"]) for c in candidates]
                     vparams = SamplingParams(temperature=0.0, max_tokens=1, logprobs=20)
+                    verifier_started = time.perf_counter()
                     verdicts = llm.generate(vprompts, vparams)
+                    verifier_elapsed = time.perf_counter() - verifier_started
                     for verdict in verdicts:
                         p, source, _ = ptrue_from_output(verdict)
                         ptrue_values.append(p)
                         ptrue_sources.append(source)
+                        verifier_prompt_tokens += len(getattr(verdict, "prompt_token_ids", []) or [])
+                        if getattr(verdict, "outputs", None):
+                            verifier_generated_tokens += len(getattr(verdict.outputs[0], "token_ids", []) or [])
                     if ptrue_values:
                         chosen = max(range(len(candidates)), key=lambda i: (ptrue_values[i], candidates[i]["cumulative_logprob"] or -1e9))
                     else:
@@ -393,6 +403,14 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     "candidates": candidates,
                     "p_true": ptrue_values,
                     "ptrue_source": ptrue_sources,
+                    "prompt_tokens": len(getattr(request_output, "prompt_token_ids", []) or []),
+                    "verifier_prompt_tokens": verifier_prompt_tokens,
+                    "generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates),
+                    "verifier_generated_tokens": verifier_generated_tokens,
+                    "total_generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates) + verifier_generated_tokens,
+                    "generation_elapsed_seconds": generation_elapsed / max(len(batch), 1),
+                    "verifier_elapsed_seconds": verifier_elapsed / max(len(batch), 1),
+                    "elapsed_seconds": (generation_elapsed + verifier_elapsed) / max(len(batch), 1),
                 }
                 records.append(record)
             write_jsonl(out_fp, records, mode="a")
@@ -408,6 +426,10 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
             for c in r.get("candidates", []):
                 token_counts.append(int(c.get("tokens", 0)))
                 truncated += int(c.get("finish_reason") == "length")
+        total_prompt_tokens = sum(int(r.get("prompt_tokens", 0)) + int(r.get("verifier_prompt_tokens", 0)) for r in results)
+        total_generated_tokens = sum(int(r.get("total_generated_tokens", sum(int(c.get("tokens", 0)) for c in r.get("candidates", [])))) for r in results)
+        total_verifier_tokens = sum(int(r.get("verifier_generated_tokens", 0)) for r in results)
+        total_elapsed_seconds = sum(float(r.get("elapsed_seconds", 0.0)) for r in results)
         summary = {
             "model": model_tag,
             "dataset": dataset,
@@ -417,6 +439,12 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
             "correct": correct,
             "accuracy": correct / max(total, 1),
             "avg_output_tokens": sum(token_counts) / max(len(token_counts), 1),
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_generated_tokens": total_generated_tokens,
+            "total_verifier_generated_tokens": total_verifier_tokens,
+            "avg_total_generated_tokens_per_question": total_generated_tokens / max(total, 1),
+            "total_elapsed_seconds": total_elapsed_seconds,
+            "avg_elapsed_seconds_per_question": total_elapsed_seconds / max(total, 1),
             "truncated_count": truncated,
             "truncation_rate": truncated / max(len(token_counts), 1),
             "candidate_count_per_question": 8 if method in {"sc8", "bon8"} else (4 if method == "beam4" else 1),
