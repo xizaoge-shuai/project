@@ -78,7 +78,7 @@ PY
         echo "[$(date '+%F %T')] MODEL=$MODEL_STATUS"
 
         if [[ "$MODEL_STATUS" == READY:* ]]; then
-            CURRENT_SIZE="\${MODEL_STATUS#READY:}"
+            CURRENT_SIZE="${MODEL_STATUS#READY:}"
             if [ "$CURRENT_SIZE" = "$PREVIOUS_SIZE" ]; then
                 STABLE_COUNT=$((STABLE_COUNT + 1))
             else
@@ -142,8 +142,8 @@ PY
             "$PYTHON" -u scripts/run_independent_baselines_v2.py \
                 --model-tag "$MODEL_TAG" \
                 --model-path "$MODEL_DIR" \
-                --datasets "\${DATASETS[@]}" \
-                --methods "\${METHODS[@]}" \
+                --datasets "${DATASETS[@]}" \
+                --methods "${METHODS[@]}" \
                 --max-model-len 4096 \
                 --gpu-memory-utilization "$GPU_UTIL" \
                 --batch-direct 8
