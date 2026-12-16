@@ -152,60 +152,9 @@ PY
             echo "[PREDICTIONS] outputs/predictions/independent_baselines_v2/$MODEL_TAG"
             echo "[METRICS] outputs/metrics/independent_baselines_v2/$MODEL_TAG"
 
-            if [ "$RUN_STATUS" -eq 0 ] && { [ "$MODEL_TAG" = "qwen7b" ] || [ "$MODEL_TAG" = "qwen3b" ]; }; then
-                if [ "$MODEL_TAG" = "qwen7b" ]; then
-                    GEN_CFG="configs/model/generator_llama_local_rewrite.yaml"
-                else
-                    GEN_CFG="configs/model/generator_qwen25_3b_original.yaml"
-                fi
-
-                POOL_ROOT="data/processed/trajectories/acl_candidate_pool/$MODEL_TAG"
-                mkdir -p "$POOL_ROOT"
-                echo "[POOL P] generating 16 candidates/question for $MODEL_TAG"
-
-                /usr/bin/python -u scripts/generate_numeric_trajectories_resume.py \
-                    --input data/processed/unified/gsm8k/test.jsonl \
-                    --output "$POOL_ROOT/gsm8k_pool16_seed42.jsonl" \
-                    --generator_config "$GEN_CFG" --dataset gsm8k --n_traj 16 --max_samples 0 \
-                    --max_new_tokens 256 --temperature 0.8 --top_p 0.95 --seed 42
-                echo "[POOL P] GSM8K status=$?"
-
-                /usr/bin/python -u scripts/generate_numeric_trajectories_resume.py \
-                    --input data/processed/unified/svamp/test.jsonl \
-                    --output "$POOL_ROOT/svamp_pool16_seed42.jsonl" \
-                    --generator_config "$GEN_CFG" --dataset svamp --n_traj 16 --max_samples 0 \
-                    --max_new_tokens 384 --temperature 0.8 --top_p 0.95 --seed 42
-                echo "[POOL P] SVAMP status=$?"
-
-                if [ -s data/processed/unified/asdiv/test_numeric_full.jsonl ]; then
-                    ASDIV_INPUT="data/processed/unified/asdiv/test_numeric_full.jsonl"
-                elif [ -s data/processed/unified/asdiv/test_numeric_full2305.jsonl ]; then
-                    ASDIV_INPUT="data/processed/unified/asdiv/test_numeric_full2305.jsonl"
-                else
-                    ASDIV_INPUT="data/processed/unified/asdiv/test.jsonl"
-                fi
-                /usr/bin/python -u scripts/generate_numeric_trajectories_resume.py \
-                    --input "$ASDIV_INPUT" \
-                    --output "$POOL_ROOT/asdiv_pool16_seed42.jsonl" \
-                    --generator_config "$GEN_CFG" --dataset asdiv --n_traj 16 --max_samples 0 \
-                    --max_new_tokens 384 --temperature 0.8 --top_p 0.95 --seed 42
-                echo "[POOL P] ASDiv status=$?"
-
-                /usr/bin/python -u scripts/generate_math500_trajectories_vllm.py \
-                    --input data/processed/unified/math500/test.jsonl \
-                    --output "$POOL_ROOT/math500_pool16_seed42.jsonl" \
-                    --generator_config "$GEN_CFG" --dataset math500 --n_traj 16 --max_samples 0 \
-                    --max_new_tokens 1024 --temperature 0.8 --top_p 0.95 --seed 42 --batch_size 4
-                echo "[POOL P] MATH500 status=$?"
-
-                /usr/bin/python -u scripts/generate_reasoning_qa_trajectories_vllm.py \
-                    --input data/processed/unified/mathqa/test.jsonl \
-                    --output "$POOL_ROOT/mathqa_pool16_seed42.jsonl" \
-                    --generator_config "$GEN_CFG" --dataset mathqa --n_traj 16 --max_samples 0 \
-                    --max_new_tokens 768 --temperature 0.8 --top_p 0.95 --seed 42 --batch_size 4
-                echo "[POOL P] MathQA status=$?"
-                echo "[POOL P FINISHED] $MODEL_TAG -> $POOL_ROOT"
-            fi
+            echo "[MATRIX FINISHED] model=$MODEL_TAG status=$RUN_STATUS"
+            echo "[PREDICTIONS] outputs/predictions/independent_baselines_v2/$MODEL_TAG"
+            echo "[METRICS] outputs/metrics/independent_baselines_v2/$MODEL_TAG"
         else
             echo "[STOP] model is ready but one or more ACL datasets are missing/invalid; no partial matrix launched"
         fi
