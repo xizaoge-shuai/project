@@ -310,7 +310,14 @@ def main():
     }
     manifest["files"]["gsm8k"] = write_jsonl(Path("gsm8k") / "test.jsonl", prepared["gsm8k"])
     manifest["files"]["svamp"] = write_jsonl(Path("svamp") / "test.jsonl", prepared["svamp"])
-    manifest["files"]["asdiv"] = write_jsonl(Path("asdiv") / "test.jsonl", prepared["asdiv"])
+    # The baseline runner prioritizes test_numeric_full.jsonl; overwrite it
+    # and keep test.jsonl as the canonical dataset alias to avoid stale-file selection.
+    manifest["files"]["asdiv"] = write_jsonl(
+        Path("asdiv") / "test_numeric_full.jsonl", prepared["asdiv"]
+    )
+    manifest["files"]["asdiv_test_alias"] = write_jsonl(
+        Path("asdiv") / "test.jsonl", prepared["asdiv"]
+    )
     manifest["files"]["math500"] = write_jsonl(Path("math500") / "test.jsonl", prepared["math500"])
     manifest["files"]["mathqa"] = write_jsonl(Path("mathqa") / "test.jsonl", prepared["mathqa"])
     manifest["files"]["bbh_logical5"] = write_jsonl(
