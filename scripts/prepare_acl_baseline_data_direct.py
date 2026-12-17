@@ -127,28 +127,28 @@ def read_parquet(path):
     return [dict(row) for row in ds]
 
 
-def is_numeric_gold(value):
-    s = str(value or "").strip().lower()
-    if not s:
-        return False
-
-    t = s.replace(",", "")
-    t = t.replace("$", "").replace("€", "").replace("£", "")
-    t = t.replace("%", "").strip()
-
-    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", t):
-        return True
-    if re.fullmatch(r"[-+]?\d+\s*/\s*[-+]?\d+", t):
-        return True
-    if re.fullmatch(r"[-+]?\d+\s+\d+\s*/\s*\d+", t):
-        return True
-    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:\s*[,;/]\s*[-+]?\d+(?:\.\d+)?)+", t):
-        return True
-    if re.search(r"[a-zA-Z]", t):
-        return False
-    if re.search(r"\d", t) and re.fullmatch(r"[-+*/().\d\s,/%]+", t):
-        return True
-    return False
+def numeric_answer(value):
+    """Match the numeric extractor used by run_independent_baselines_v2.py."""
+    s = str(value or "").replace(",", "").replace("$", "").strip()
+    if "####" in s:
+        s = s.split("####")[-1].strip()
+    values = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", s)
+    if not values:
+        return ""
+    value = values[-1]
+    if "/" in value:
+        try:
+            numerator, denominator = value.split("/", 1)
+            return str(round(float(numerator) / float(denominator), 10)).rstrip("0").rstrip(".")
+        except Exception:
+            pass
+    try:
+        number = float(value)
+        if abs(number - round(number)) < 1e-9:
+            return str(int(round(number)))
+        return f"{number:.10f}".rstrip("0").rstrip(".")
+    except Exception:
+        return value
 
 
 def write_jsonl(relative_path, rows):
@@ -208,8 +208,9 @@ def main():
     asdiv = []
     asdiv_text = 0
     for i, r in enumerate(rows):
-        ans = str(r.get("answer", "")).strip()
-        if not is_numeric_gold(ans):
+        raw_answer = str(r.get("answer", "")).strip()
+        ans = numeric_answer(raw_answer)
+        if not ans:
             asdiv_text += 1
             continue
         q = (str(r.get("body", "")) + " " + str(r.get("question", ""))).strip()
