@@ -511,7 +511,8 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
         "answer_parse_failures": parse_failures,
         "answer_parse_failure_rate": parse_failures / max(len(token_counts), 1),
         "finish_reason_counts": dict(finish_reasons),
-        "candidate_count_per_question": sum(int(r.get("candidate_count", 0)) for r in results) / max(total, 1),
+        "candidate_count_per_question": 8 if method in {"sc8", "bon8"} else (4 if method == "beam4" else 1),
+        "returned_outputs_per_question": sum(int(r.get("candidate_count", 0)) for r in results) / max(total, 1),
     }
     mfp = metric_path(model_tag, dataset, method)
     mfp.parent.mkdir(parents=True, exist_ok=True)
