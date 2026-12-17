@@ -412,6 +412,7 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     "generation_completions": len(candidates),
                     "verifier_completions": len(ptrue_values),
                     "logical_model_completions": len(candidates) + len(ptrue_values),
+                    "llm_stage_calls": 1 + int(method == "bon8"),
                     "generation_elapsed_seconds": generation_elapsed / max(len(batch), 1),
                     "verifier_elapsed_seconds": verifier_elapsed / max(len(batch), 1),
                     "elapsed_seconds": (generation_elapsed + verifier_elapsed) / max(len(batch), 1),
@@ -464,6 +465,7 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
     total_candidate_completions = sum(int(r.get("generation_completions", r.get("candidate_count", 0))) for r in results)
     total_verifier_completions = sum(int(r.get("verifier_completions", len(r.get("p_true", [])))) for r in results)
     total_model_completions = sum(int(r.get("logical_model_completions", r.get("candidate_count", 0) + len(r.get("p_true", [])))) for r in results)
+    total_llm_stage_calls = sum(int(r.get("llm_stage_calls", 1 + int(bool(r.get("p_true"))))) for r in results)
     total_elapsed_seconds = sum(float(r.get("elapsed_seconds", 0.0)) for r in results)
     per_question_latency = sorted(float(r.get("elapsed_seconds", 0.0)) for r in results)
 
@@ -494,10 +496,13 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
         "total_verifier_completions": total_verifier_completions,
         "total_model_completions": total_model_completions,
         "avg_model_completions_per_question": total_model_completions / max(total, 1),
+        "total_llm_stage_calls": total_llm_stage_calls,
+        "avg_llm_stage_calls_per_question": total_llm_stage_calls / max(total, 1),
         "total_elapsed_seconds": total_elapsed_seconds,
         "avg_elapsed_seconds_per_question": total_elapsed_seconds / max(total, 1),
         "p50_batch_amortized_seconds_per_question": percentile(per_question_latency, 0.50),
         "p95_batch_amortized_seconds_per_question": percentile(per_question_latency, 0.95),
+        "avg_output_tokens": sum(token_counts) / max(len(token_counts), 1),
         "avg_output_tokens_per_candidate": sum(token_counts) / max(len(token_counts), 1),
         "truncated_count": truncated,
         "truncation_rate": truncated / max(len(token_counts), 1),
