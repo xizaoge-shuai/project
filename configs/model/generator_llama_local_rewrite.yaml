@@ -1,7 +1,7 @@
 backend: vllm
-model_name_or_path: Qwen/Qwen2.5-7B-Instruct
+model_name_or_path: /root/autodl-tmp/models/Qwen2.5-7B-Instruct
 
-max_new_tokens: 96
+max_new_tokens: 384
 temperature: 0.2
 top_p: 0.9
 top_k: -1
@@ -12,9 +12,9 @@ seed: 42
 stop: null
 
 tensor_parallel_size: 1
-max_model_len: 4096
-gpu_memory_utilization: 0.95
+max_model_len: 2048
+gpu_memory_utilization: 0.60
 dtype: auto
 trust_remote_code: true
-enforce_eager: false
+enforce_eager: true
 disable_log_stats: true

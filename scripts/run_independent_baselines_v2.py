@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Independent baselines for the PCE ACL revision.
+
+Direct1/CoT1 are single-call methods and never consume a candidate pool.
+SC8, BoN8 and Beam4 each run their own generation procedure; no candidates
+are reused across methods.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import time
+from collections import Counter
+from pathlib import Path
+
+from vllm import LLM, SamplingParams
+
+EXPECTED = {
+    "gsm8k": 1319,
+    "svamp": 300,
+    "asdiv": 2249,
+    "math500": 500,
+    "mathqa": 500,
+    "bbh_logical5": 100,
+    "bbh_formal": 100,
+}
+DATA_PATHS = {
+    "gsm8k": [
+        "data/processed/unified/gsm8k/test.jsonl",
+        "data/processed/unified/model_ablation/gsm8k_scope.jsonl",
+    ],
+    "svamp": [
+        "data/processed/unified/svamp/test.jsonl",
+        "data/processed/unified/model_ablation/svamp_scope.jsonl",
+    ],
+    "asdiv": [
+        "data/processed/unified/asdiv/test_numeric_full.jsonl",
+        "data/processed/unified/asdiv/test_numeric_full2305.jsonl",
+        "data/processed/unified/asdiv/test.jsonl",
+        "data/processed/unified/model_ablation/asdiv_scope.jsonl",
+    ],
+    "math500": [
+        "data/processed/unified/math500/test.jsonl",
+        "data/processed/unified/model_ablation/math500_scope.jsonl",
+    ],
+    "mathqa": [
+        "data/processed/unified/mathqa/test.jsonl",
+        "data/processed/unified/model_ablation/mathqa_scope.jsonl",
+    ],
+    "bbh_logical5": ["data/processed/unified/bbh_logic/logical_deduction_five_objects.jsonl"],
+    "bbh_formal": ["data/processed/unified/bbh_logic/formal_fallacies.jsonl"],
+}
+
+def read_jsonl(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+def write_jsonl(path, rows, mode="a"):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, mode, encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+def first_value(row, keys, default=""):
+    for key in keys:
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return value
+    return default
+
+def sample_id(row, index):
+    return str(first_value(row, ["sample_id", "id", "qid", "question_id", "problem_id"], f"sample_{index}"))
+
+def get_question(row):
+    return str(first_value(row, ["question", "problem", "Problem", "Question", "input", "prompt"]))
+
+def get_context(row):
+    return str(first_value(row, ["context", "options", "Choices", "choices"]))
+
+def get_gold(row, dataset):
+    if dataset == "mathqa":
+        return str(first_value(row, ["gold_answer", "correct", "answer", "Answer"]))
+    return str(first_value(row, ["gold_answer", "answer", "Answer", "target"]))
+
+def numeric_value(text):
+    s = str(text or "").replace(",", "").replace("$", "").strip()
+    if "####" in s:
+        s = s.split("####")[-1].strip()
+    vals = re.findall(r"[-+]?\d+(?:\.\d+)?(?:/\d+)?", s)
+    if not vals:
+        return ""
+    value = vals[-1]
+    if "/" in value:
+        try:
+            a, b = value.split("/", 1)
+            return str(round(float(a) / float(b), 10)).rstrip("0").rstrip(".")
+        except Exception:
+            pass
+    try:
+        x = float(value)
+        if abs(x - round(x)) < 1e-9:
+            return str(int(round(x)))
+        return f"{x:.10f}".rstrip("0").rstrip(".")
+    except Exception:
+        return value
+
+def choice_value(text):
+    s = str(text or "").strip().lower()
+    m = re.search(r"(?:final answer|answer)\s*[:：]\s*[\(\[]?([abcde])", s, re.I)
+    if not m:
+        m = re.search(r"\b([abcde])\b", s)
+    return m.group(1).lower() if m else s[:1]
+
+def strip_math(text):
+    s = str(text or "").strip().lower()
+    s = re.sub(r"\\boxed\s*\{", "", s)
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("$", "").replace("\\,", "").replace("\\!", "")
+    s = s.replace("\\cdot", "*").replace("\\times", "*")
+    s = re.sub(r"\s+", "", s)
+    return s.strip(" .;")
+
+def extract_boxed(text):
+    s = str(text or "")
+    pos = s.rfind(r"\boxed")
+    if pos >= 0:
+        start = s.find("{", pos)
+        if start >= 0:
+            depth = 0
+            for i in range(start, len(s)):
+                if s[i] == "{":
+                    depth += 1
+                elif s[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return s[start + 1:i].strip()
+    return ""
+
+def extract_answer(text, dataset):
+    s = str(text or "").strip()
+    boxed = extract_boxed(s)
+    if dataset == "math500" and boxed:
+        return boxed
+    patterns = [
+        r"Final Answer\s*[:：]\s*([^\n]+)",
+        r"Therefore,\s*the final answer is\s*[:：]?\s*([^\n]+)",
+        r"The answer is\s*[:：]?\s*([^\n]+)",
+        r"Answer\s*[:：]\s*([^\n]+)",
+        r"####\s*([^\n]+)",
+    ]
+    for pattern in patterns:
+        found = re.findall(pattern, s, flags=re.I)
+        if found:
+            ans = found[-1].strip().splitlines()[0].strip()
+            return ans
+    lines = [x.strip() for x in s.splitlines() if x.strip()]
+    return lines[-1] if lines else ""
+
+def normalize_answer(value, dataset):
+    if dataset == "mathqa":
+        return choice_value(value)
+    if dataset == "math500":
+        return strip_math(value)
+    if dataset.startswith("bbh_"):
+        return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+    return numeric_value(value)
+
+def is_correct(pred, gold, dataset):
+    if dataset == "math500":
+        try:
+            from math_verify import parse, verify
+            return bool(verify(parse(str(gold)), parse(str(pred))))
+        except Exception:
+            return normalize_answer(pred, dataset) == normalize_answer(gold, dataset)
+    return normalize_answer(pred, dataset) == normalize_answer(gold, dataset)
+
+def load_dataset_rows(dataset):
+    candidates = [Path(x) for x in DATA_PATHS[dataset]]
+    source = next((p for p in candidates if p.exists()), None)
+    if source is None:
+        raise FileNotFoundError(
+            f"{dataset}: no prepared JSONL found. Expected one of: "
+            + ", ".join(str(x) for x in candidates)
+        )
+    rows = read_jsonl(source)
+    normalized = []
+    for i, row in enumerate(rows):
+        q = get_question(row)
+        gold = get_gold(row, dataset)
+        if dataset == "asdiv":
+            gold_num = numeric_value(gold)
+            if not gold_num:
+                continue
+            gold = gold_num
+            if not q:
+                body = str(row.get("body", ""))
+                q = (body + " " + str(row.get("question", ""))).strip()
+        if dataset == "mathqa":
+            q = str(first_value(row, ["question", "Problem", "problem"]))
+        if dataset == "math500":
+            q = str(first_value(row, ["question", "problem", "Problem"]))
+        if not q or not gold:
+            continue
+        normalized.append({
+            "sample_id": sample_id(row, i),
+            "question": q,
+            "context": get_context(row),
+            "gold_answer": str(gold),
+        })
+    if dataset == "mathqa":
+        normalized = normalized[:500]
+    if len(normalized) != EXPECTED[dataset]:
+        raise RuntimeError(
+            f"{dataset}: expected {EXPECTED[dataset]} samples, found {len(normalized)} "
+            f"from {source}; do not silently run a partial/mismatched benchmark."
+        )
+    print(f"[DATA] {dataset}: {len(normalized)} rows from {source}")
+    return normalized
+
+def build_prompt(row, dataset, method):
+    q = row["question"]
+    ctx = row.get("context", "")
+    task = q
+    if ctx:
+        task += "\nOptions:\n" + ctx
+    if dataset == "mathqa":
+        answer_format = "one option letter (a, b, c, d, or e)"
+    elif dataset == "math500":
+        answer_format = r"the final mathematical expression inside \boxed{...}"
+    elif dataset.startswith("bbh_"):
+        answer_format = "the exact short answer required by the task"
+    else:
+        answer_format = "the final numeric answer"
+    if method == "direct1":
+        instruction = (
+            "Solve the problem directly. Do not provide chain-of-thought or intermediate steps. "
+            f"Return only the {answer_format}, on one line as Final Answer: <answer>."
+        )
+    else:
+        instruction = (
+            "Solve the problem carefully step by step and check the result. "
+            f"The last line must be Final Answer: <answer>, containing {answer_format}."
+        )
+        if dataset == "math500":
+            instruction += r" Put the final expression in \boxed{...}."
+    return f"{instruction}\n\nProblem:\n{task}\n\nSolution:\n"
+
+def verify_prompt(question, candidate_text, answer):
+    return (
+        "You are verifying a reasoning path.\n\n"
+        f"Problem:\n{question}\n\n"
+        f"Candidate reasoning:\n{candidate_text[-6000:]}\n\n"
+        f"Candidate final answer:\n{answer}\n\n"
+        "Is the candidate final answer correct for the problem? "
+        "Answer with exactly one token: 1 for correct, 0 for incorrect.\nAnswer:"
+    )
+
+def ptrue_from_output(output):
+    text = ""
+    try:
+        text = output.outputs[0].text.strip()
+    except Exception:
+        pass
+    lp1 = lp0 = None
+    try:
+        logprobs = output.outputs[0].logprobs[0]
+    except Exception:
+        logprobs = None
+    if isinstance(logprobs, dict):
+        for key, obj in logprobs.items():
+            token = getattr(obj, "decoded_token", None) or getattr(obj, "token", None) or str(key)
+            lp = getattr(obj, "logprob", None)
+            if lp is None and isinstance(obj, dict):
+                lp = obj.get("logprob")
+            if lp is None:
+                continue
+            token = str(token).replace("▁", " ").strip()
+            if token == "1":
+                lp1 = float(lp) if lp1 is None else max(lp1, float(lp))
+            elif token == "0":
+                lp0 = float(lp) if lp0 is None else max(lp0, float(lp))
+    if lp1 is not None and lp0 is not None:
+        m = max(lp1, lp0)
+        a, b = math.exp(lp1 - m), math.exp(lp0 - m)
+        return a / max(a + b, 1e-12), "logprob_1_vs_0", text
+    if text.startswith("1"):
+        return 0.9, "fallback_generated_1", text
+    if text.startswith("0"):
+        return 0.1, "fallback_generated_0", text
+    return 0.5, "fallback_unknown", text
+
+def majority_answer(answers, dataset):
+    normed = [normalize_answer(x, dataset) for x in answers]
+    normed = [x for x in normed if x]
+    if not normed:
+        return ""
+    counts = Counter(normed)
+    first = {}
+    for i, value in enumerate(normed):
+        first.setdefault(value, i)
+    return sorted(counts, key=lambda x: (-counts[x], first[x]))[0]
+
+def output_path(model_tag, dataset, method):
+    return Path("outputs/predictions/independent_baselines_v2") / model_tag / f"{dataset}_{method}.jsonl"
+
+def metric_path(model_tag, dataset, method):
+    return Path("outputs/metrics/independent_baselines_v2") / model_tag / f"{dataset}_{method}.json"
+
+def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
+    out_fp = output_path(model_tag, dataset, method)
+    out_fp.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out_fp.exists():
+        for r in read_jsonl(out_fp):
+            done.add(str(r.get("sample_id")))
+    pending = [r for r in rows if r["sample_id"] not in done]
+    if not pending:
+        print(f"[SKIP COMPLETE] {model_tag}/{dataset}/{method}")
+    else:
+        print(f"[RUN] {model_tag}/{dataset}/{method}: pending={len(pending)}")
+        max_tokens = 512 if method == "direct1" else (3072 if dataset == "math500" and method in {"cot1", "beam4"} else 2048)
+        if method == "sc8":
+            params = SamplingParams(n=8, temperature=0.7, top_p=0.95, max_tokens=2048, seed=42)
+            chunk_size = 1
+        elif method == "bon8":
+            params = SamplingParams(n=8, temperature=0.7, top_p=0.95, max_tokens=2048, seed=142)
+            chunk_size = 1
+        elif method == "beam4":
+            params = SamplingParams(n=1, best_of=4, use_beam_search=True, temperature=0.0, top_p=1.0, max_tokens=max_tokens)
+            chunk_size = 1
+        else:
+            params = SamplingParams(n=1, temperature=0.2, top_p=0.9, max_tokens=max_tokens, seed=42)
+            chunk_size = batch_direct
+        for start in range(0, len(pending), chunk_size):
+            batch = pending[start:start + chunk_size]
+            prompts = [build_prompt(r, dataset, "direct1" if method == "direct1" else "cot") for r in batch]
+            generation_started = time.perf_counter()
+            generated = llm.generate(prompts, params)
+            generation_elapsed = time.perf_counter() - generation_started
+            records = []
+            for row, request_output in zip(batch, generated):
+                candidates = []
+                for cand in request_output.outputs:
+                    txt = cand.text
+                    ans = extract_answer(txt, dataset)
+                    candidates.append({
+                        "text": txt,
+                        "answer": ans,
+                        "normalized_answer": normalize_answer(ans, dataset),
+                        "tokens": len(getattr(cand, "token_ids", []) or []),
+                        "finish_reason": getattr(cand, "finish_reason", "unknown"),
+                        "cumulative_logprob": getattr(cand, "cumulative_logprob", None),
+                    })
+                ptrue_values = []
+                ptrue_sources = []
+                verifier_elapsed = 0.0
+                verifier_prompt_tokens = 0
+                verifier_generated_tokens = 0
+                if method == "bon8":
+                    vprompts = [verify_prompt(row["question"], c["text"], c["answer"]) for c in candidates]
+                    vparams = SamplingParams(temperature=0.0, max_tokens=1, logprobs=20)
+                    verifier_started = time.perf_counter()
+                    verdicts = llm.generate(vprompts, vparams)
+                    verifier_elapsed = time.perf_counter() - verifier_started
+                    for verdict in verdicts:
+                        p, source, _ = ptrue_from_output(verdict)
+                        ptrue_values.append(p)
+                        ptrue_sources.append(source)
+                        verifier_prompt_tokens += len(getattr(verdict, "prompt_token_ids", []) or [])
+                        if getattr(verdict, "outputs", None):
+                            verifier_generated_tokens += len(getattr(verdict.outputs[0], "token_ids", []) or [])
+                    if ptrue_values:
+                        chosen = max(range(len(candidates)), key=lambda i: (ptrue_values[i], candidates[i]["cumulative_logprob"] or -1e9))
+                    else:
+                        chosen = 0
+                    prediction = candidates[chosen]["answer"]
+                elif method == "sc8":
+                    chosen_norm = majority_answer([c["answer"] for c in candidates], dataset)
+                    chosen = next((i for i, c in enumerate(candidates) if c["normalized_answer"] == chosen_norm), 0)
+                    prediction = chosen_norm
+                else:
+                    chosen = 0
+                    prediction = candidates[0]["answer"] if candidates else ""
+                gold = row["gold_answer"]
+                record = {
+                    "sample_id": row["sample_id"],
+                    "dataset": dataset,
+                    "model": model_tag,
+                    "method": method,
+                    "question": row["question"],
+                    "gold_answer": gold,
+                    "prediction": prediction,
+                    "normalized_prediction": normalize_answer(prediction, dataset),
+                    "correct": bool(is_correct(prediction, gold, dataset)),
+                    "candidate_count": len(candidates),
+                    "selected_candidate": chosen,
+                    "candidates": candidates,
+                    "p_true": ptrue_values,
+                    "ptrue_source": ptrue_sources,
+                    "prompt_tokens": len(getattr(request_output, "prompt_token_ids", []) or []),
+                    "verifier_prompt_tokens": verifier_prompt_tokens,
+                    "generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates),
+                    "verifier_generated_tokens": verifier_generated_tokens,
+                    "total_generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates) + verifier_generated_tokens,
+                    "generation_elapsed_seconds": generation_elapsed / max(len(batch), 1),
+                    "verifier_elapsed_seconds": verifier_elapsed / max(len(batch), 1),
+                    "elapsed_seconds": (generation_elapsed + verifier_elapsed) / max(len(batch), 1),
+                }
+                records.append(record)
+            write_jsonl(out_fp, records, mode="a")
+            print(f"[PROGRESS] {model_tag}/{dataset}/{method}: {min(start + len(batch), len(pending))}/{len(pending)}")
+
+    results = read_jsonl(out_fp) if out_fp.exists() else []
+    if results:
+        total = len(results)
+        correct = sum(bool(r.get("correct")) for r in results)
+        token_counts = []
+        truncated = 0
+        for r in results:
+            for c in r.get("candidates", []):
+                token_counts.append(int(c.get("tokens", 0)))
+                truncated += int(c.get("finish_reason") == "length")
+        total_prompt_tokens = sum(int(r.get("prompt_tokens", 0)) + int(r.get("verifier_prompt_tokens", 0)) for r in results)
+        total_generated_tokens = sum(int(r.get("total_generated_tokens", sum(int(c.get("tokens", 0)) for c in r.get("candidates", [])))) for r in results)
+        total_verifier_tokens = sum(int(r.get("verifier_generated_tokens", 0)) for r in results)
+        total_elapsed_seconds = sum(float(r.get("elapsed_seconds", 0.0)) for r in results)
+        summary = {
+            "model": model_tag,
+            "dataset": dataset,
+            "method": method,
+            "questions": total,
+            "expected_questions": len(rows),
+            "correct": correct,
+            "accuracy": correct / max(total, 1),
+            "avg_output_tokens": sum(token_counts) / max(len(token_counts), 1),
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_generated_tokens": total_generated_tokens,
+            "total_verifier_generated_tokens": total_verifier_tokens,
+            "avg_total_generated_tokens_per_question": total_generated_tokens / max(total, 1),
+            "total_elapsed_seconds": total_elapsed_seconds,
+            "avg_elapsed_seconds_per_question": total_elapsed_seconds / max(total, 1),
+            "truncated_count": truncated,
+            "truncation_rate": truncated / max(len(token_counts), 1),
+            "candidate_count_per_question": 8 if method in {"sc8", "bon8"} else (4 if method == "beam4" else 1),
+        }
+        mfp = metric_path(model_tag, dataset, method)
+        mfp.parent.mkdir(parents=True, exist_ok=True)
+        mfp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("[SUMMARY]", json.dumps(summary, ensure_ascii=False))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-tag", required=True, choices=["qwen7b", "qwen3b", "ds7b", "ds14b"])
+    ap.add_argument("--model-path", required=True)
+    ap.add_argument("--datasets", nargs="+", default=["gsm8k", "svamp", "asdiv", "math500", "mathqa"])
+    ap.add_argument("--methods", nargs="+", default=["direct1", "cot1", "sc8", "bon8", "beam4"],
+                    choices=["direct1", "cot1", "sc8", "bon8", "beam4"])
+    ap.add_argument("--max-model-len", type=int, default=6144)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.78)
+    ap.add_argument("--batch-direct", type=int, default=16)
+    args = ap.parse_args()
+
+    rows_by_dataset = {ds: load_dataset_rows(ds) for ds in args.datasets}
+    print("========== MODEL LOAD ==========")
+    print("model_path =", args.model_path)
+    print("model_tag =", args.model_tag)
+    print("max_model_len =", args.max_model_len)
+    print("gpu_memory_utilization =", args.gpu_memory_utilization)
+
+    llm = LLM(
+        model=args.model_path,
+        tensor_parallel_size=1,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        dtype="auto",
+        trust_remote_code=True,
+        enforce_eager=True,
+    )
+    for dataset in args.datasets:
+        rows = rows_by_dataset[dataset]
+        for method in args.methods:
+            try:
+                run_method(llm, rows, dataset, args.model_tag, method, args.batch_direct)
+            except Exception as exc:
+                print(f"[METHOD FAILED] {args.model_tag}/{dataset}/{method}: {type(exc).__name__}: {exc}")
+    print("========== BASELINE RUN FINISHED ==========")
+
+if __name__ == "__main__":
+    main()
