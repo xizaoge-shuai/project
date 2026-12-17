@@ -9,7 +9,6 @@ import hashlib
 import json
 import re
 import subprocess
-import zipfile
 from pathlib import Path
 
 from datasets import load_dataset
@@ -43,7 +42,8 @@ SOURCES = {
         "https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/main/test.jsonl",
     ],
     "mathqa": [
-        "https://math-qa.github.io/math-QA/data/MathQA.zip",
+        "https://hf-mirror.com/datasets/tasksource/math_qa/resolve/main/default/test.parquet",
+        "https://huggingface.co/datasets/tasksource/math_qa/resolve/main/default/test.parquet",
     ],
     "bbh_logical5": [
         "https://hf-mirror.com/datasets/lukaemon/bbh/resolve/main/logical_deduction_five_objects/test-00000-of-00001.parquet",
@@ -63,7 +63,7 @@ def download(name):
         "svamp": ".json",
         "asdiv": ".parquet",
         "math500": ".jsonl",
-        "mathqa": ".zip",
+        "mathqa": ".parquet",
         "bbh_logical5": ".parquet",
         "bbh_formal": ".parquet",
     }[name]
@@ -219,11 +219,7 @@ def main():
     ]
 
     print("[PARSE] MathQA", flush=True)
-    with zipfile.ZipFile(raw["mathqa"]) as zf:
-        member = next((n for n in zf.namelist() if n.endswith("/test.json") or n == "test.json"), None)
-        if member is None:
-            raise RuntimeError("MathQA.zip does not contain test.json")
-        mathqa_all = json.loads(zf.read(member).decode("utf-8"))
+    mathqa_all = read_parquet(raw["mathqa"])
     prepared["mathqa"] = [
         {
             "sample_id": f"mathqa_test_{i}",
