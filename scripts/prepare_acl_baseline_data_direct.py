@@ -127,11 +127,28 @@ def read_parquet(path):
     return [dict(row) for row in ds]
 
 
-def numeric_answer(value):
-    s = str(value or "").strip().replace(",", "")
-    s = s.replace("$", "").replace("€", "").replace("£", "").replace("%", "")
-    s = re.sub(r"\s*\([^()]*\)\s*$", "", s).strip()
-    return s if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s) else ""
+def is_numeric_gold(value):
+    s = str(value or "").strip().lower()
+    if not s:
+        return False
+
+    t = s.replace(",", "")
+    t = t.replace("$", "").replace("€", "").replace("£", "")
+    t = t.replace("%", "").strip()
+
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", t):
+        return True
+    if re.fullmatch(r"[-+]?\d+\s*/\s*[-+]?\d+", t):
+        return True
+    if re.fullmatch(r"[-+]?\d+\s+\d+\s*/\s*\d+", t):
+        return True
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:\s*[,;/]\s*[-+]?\d+(?:\.\d+)?)+", t):
+        return True
+    if re.search(r"[a-zA-Z]", t):
+        return False
+    if re.search(r"\d", t) and re.fullmatch(r"[-+*/().\d\s,/%]+", t):
+        return True
+    return False
 
 
 def write_jsonl(relative_path, rows):
@@ -186,10 +203,14 @@ def main():
 
     print("[PARSE] ASDiv", flush=True)
     rows = read_parquet(raw["asdiv"])
+    if len(rows) != 2305:
+        raise RuntimeError(f"ASDiv full split expected 2305 rows, got {len(rows)}")
     asdiv = []
+    asdiv_text = 0
     for i, r in enumerate(rows):
-        ans = numeric_answer(r.get("answer", ""))
-        if not ans:
+        ans = str(r.get("answer", "")).strip()
+        if not is_numeric_gold(ans):
+            asdiv_text += 1
             continue
         q = (str(r.get("body", "")) + " " + str(r.get("question", ""))).strip()
         asdiv.append({
@@ -200,6 +221,15 @@ def main():
             "gold_answer": ans,
             "dataset": "asdiv",
         })
+    print(
+        f"[ASDIV SPLIT] full={len(rows)} numeric={len(asdiv)} text={asdiv_text}",
+        flush=True,
+    )
+    if len(asdiv) != 2249 or asdiv_text != 56:
+        raise RuntimeError(
+            f"ASDiv split mismatch: expected numeric=2249/text=56, "
+            f"got numeric={len(asdiv)}/text={asdiv_text}"
+        )
     prepared["asdiv"] = asdiv
 
     print("[PARSE] MATH500", flush=True)
