@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -408,6 +409,9 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     "generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates),
                     "verifier_generated_tokens": verifier_generated_tokens,
                     "total_generated_tokens": sum(int(x.get("tokens", 0)) for x in candidates) + verifier_generated_tokens,
+                    "generation_completions": len(candidates),
+                    "verifier_completions": len(ptrue_values),
+                    "logical_model_completions": len(candidates) + len(ptrue_values),
                     "generation_elapsed_seconds": generation_elapsed / max(len(batch), 1),
                     "verifier_elapsed_seconds": verifier_elapsed / max(len(batch), 1),
                     "elapsed_seconds": (generation_elapsed + verifier_elapsed) / max(len(batch), 1),
@@ -417,42 +421,97 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
             print(f"[PROGRESS] {model_tag}/{dataset}/{method}: {min(start + len(batch), len(pending))}/{len(pending)}")
 
     results = read_jsonl(out_fp) if out_fp.exists() else []
-    if results:
-        total = len(results)
-        correct = sum(bool(r.get("correct")) for r in results)
-        token_counts = []
-        truncated = 0
-        for r in results:
-            for c in r.get("candidates", []):
-                token_counts.append(int(c.get("tokens", 0)))
-                truncated += int(c.get("finish_reason") == "length")
-        total_prompt_tokens = sum(int(r.get("prompt_tokens", 0)) + int(r.get("verifier_prompt_tokens", 0)) for r in results)
-        total_generated_tokens = sum(int(r.get("total_generated_tokens", sum(int(c.get("tokens", 0)) for c in r.get("candidates", [])))) for r in results)
-        total_verifier_tokens = sum(int(r.get("verifier_generated_tokens", 0)) for r in results)
-        total_elapsed_seconds = sum(float(r.get("elapsed_seconds", 0.0)) for r in results)
-        summary = {
-            "model": model_tag,
-            "dataset": dataset,
-            "method": method,
-            "questions": total,
-            "expected_questions": len(rows),
-            "correct": correct,
-            "accuracy": correct / max(total, 1),
-            "avg_output_tokens": sum(token_counts) / max(len(token_counts), 1),
-            "total_prompt_tokens": total_prompt_tokens,
-            "total_generated_tokens": total_generated_tokens,
-            "total_verifier_generated_tokens": total_verifier_tokens,
-            "avg_total_generated_tokens_per_question": total_generated_tokens / max(total, 1),
-            "total_elapsed_seconds": total_elapsed_seconds,
-            "avg_elapsed_seconds_per_question": total_elapsed_seconds / max(total, 1),
-            "truncated_count": truncated,
-            "truncation_rate": truncated / max(len(token_counts), 1),
-            "candidate_count_per_question": 8 if method in {"sc8", "bon8"} else (4 if method == "beam4" else 1),
-        }
-        mfp = metric_path(model_tag, dataset, method)
-        mfp.parent.mkdir(parents=True, exist_ok=True)
-        mfp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        print("[SUMMARY]", json.dumps(summary, ensure_ascii=False))
+    if not results:
+        raise RuntimeError(f"{model_tag}/{dataset}/{method}: no prediction rows were produced")
+
+    expected_ids = {str(r["sample_id"]) for r in rows}
+    result_ids = [str(r.get("sample_id", "")) for r in results]
+    if len(results) != len(rows) or len(set(result_ids)) != len(rows) or set(result_ids) != expected_ids:
+        raise RuntimeError(
+            f"{model_tag}/{dataset}/{method}: incomplete/duplicate output "
+            f"rows={len(results)} unique_ids={len(set(result_ids))} expected={len(rows)}; "
+            "partial metrics were not written"
+        )
+
+    total = len(results)
+    correct = sum(bool(r.get("correct")) for r in results)
+    token_counts = []
+    finish_reasons = Counter()
+    truncated = 0
+    truncated_questions = 0
+    parse_failures = 0
+    for r in results:
+        row_truncated = False
+        for cand in r.get("candidates", []):
+            token_counts.append(int(cand.get("tokens", 0)))
+            reason = str(cand.get("finish_reason") or "unknown")
+            finish_reasons[reason] += 1
+            if reason == "length":
+                truncated += 1
+                row_truncated = True
+            if not str(cand.get("normalized_answer") or "").strip():
+                parse_failures += 1
+        truncated_questions += int(row_truncated)
+
+    total_generation_prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in results)
+    total_verifier_prompt_tokens = sum(int(r.get("verifier_prompt_tokens", 0)) for r in results)
+    total_prompt_tokens = total_generation_prompt_tokens + total_verifier_prompt_tokens
+    total_generated_tokens = sum(
+        int(r.get("total_generated_tokens", sum(int(x.get("tokens", 0)) for x in r.get("candidates", []))))
+        for r in results
+    )
+    total_verifier_tokens = sum(int(r.get("verifier_generated_tokens", 0)) for r in results)
+    total_candidate_completions = sum(int(r.get("generation_completions", r.get("candidate_count", 0))) for r in results)
+    total_verifier_completions = sum(int(r.get("verifier_completions", len(r.get("p_true", [])))) for r in results)
+    total_model_completions = sum(int(r.get("logical_model_completions", r.get("candidate_count", 0) + len(r.get("p_true", [])))) for r in results)
+    total_elapsed_seconds = sum(float(r.get("elapsed_seconds", 0.0)) for r in results)
+    per_question_latency = sorted(float(r.get("elapsed_seconds", 0.0)) for r in results)
+
+    def percentile(sorted_values, p):
+        if not sorted_values:
+            return 0.0
+        index = max(0, min(len(sorted_values) - 1, math.ceil(p * len(sorted_values)) - 1))
+        return sorted_values[index]
+
+    summary = {
+        "model": model_tag,
+        "dataset": dataset,
+        "method": method,
+        "questions": total,
+        "expected_questions": len(rows),
+        "correct": correct,
+        "accuracy": correct / max(total, 1),
+        "total_generation_prompt_tokens": total_generation_prompt_tokens,
+        "total_verifier_prompt_tokens": total_verifier_prompt_tokens,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_generated_tokens": total_generated_tokens,
+        "total_verifier_generated_tokens": total_verifier_tokens,
+        "total_tokens": total_prompt_tokens + total_generated_tokens,
+        "avg_prompt_tokens_per_question": total_prompt_tokens / max(total, 1),
+        "avg_total_generated_tokens_per_question": total_generated_tokens / max(total, 1),
+        "avg_total_tokens_per_question": (total_prompt_tokens + total_generated_tokens) / max(total, 1),
+        "total_candidate_completions": total_candidate_completions,
+        "total_verifier_completions": total_verifier_completions,
+        "total_model_completions": total_model_completions,
+        "avg_model_completions_per_question": total_model_completions / max(total, 1),
+        "total_elapsed_seconds": total_elapsed_seconds,
+        "avg_elapsed_seconds_per_question": total_elapsed_seconds / max(total, 1),
+        "p50_batch_amortized_seconds_per_question": percentile(per_question_latency, 0.50),
+        "p95_batch_amortized_seconds_per_question": percentile(per_question_latency, 0.95),
+        "avg_output_tokens_per_candidate": sum(token_counts) / max(len(token_counts), 1),
+        "truncated_count": truncated,
+        "truncation_rate": truncated / max(len(token_counts), 1),
+        "truncated_questions": truncated_questions,
+        "truncated_question_rate": truncated_questions / max(total, 1),
+        "answer_parse_failures": parse_failures,
+        "answer_parse_failure_rate": parse_failures / max(len(token_counts), 1),
+        "finish_reason_counts": dict(finish_reasons),
+        "candidate_count_per_question": sum(int(r.get("candidate_count", 0)) for r in results) / max(total, 1),
+    }
+    mfp = metric_path(model_tag, dataset, method)
+    mfp.parent.mkdir(parents=True, exist_ok=True)
+    mfp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print("[SUMMARY]", json.dumps(summary, ensure_ascii=False))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -482,14 +541,21 @@ def main():
         trust_remote_code=True,
         enforce_eager=True,
     )
+    failures = []
     for dataset in args.datasets:
         rows = rows_by_dataset[dataset]
         for method in args.methods:
             try:
                 run_method(llm, rows, dataset, args.model_tag, method, args.batch_direct)
             except Exception as exc:
+                failures.append((dataset, method, repr(exc)))
                 print(f"[METHOD FAILED] {args.model_tag}/{dataset}/{method}: {type(exc).__name__}: {exc}")
-    print("========== BASELINE RUN FINISHED ==========")
+    if failures:
+        print("========== BASELINE RUN INCOMPLETE ==========")
+        for dataset, method, error in failures:
+            print(f"[FAILED CELL] {dataset}/{method}: {error}")
+        raise SystemExit(1)
+    print("========== BASELINE RUN FINISHED: ALL CELLS COMPLETE ==========")
 
 if __name__ == "__main__":
     main()
