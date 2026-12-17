@@ -41,11 +41,6 @@ if not any((root / name).is_file() for name in tokenizers):
     print("WAIT: tokenizer")
     raise SystemExit(0)
 
-incomplete = [p for p in root.rglob("*.incomplete") if p.is_file()]
-if incomplete:
-    print("WAIT: incomplete files=" + str(len(incomplete)))
-    raise SystemExit(0)
-
 index = next((p for p in (
     root / "model.safetensors.index.json",
     root / "pytorch_model.bin.index.json",
@@ -65,13 +60,17 @@ if index:
     except Exception as error:
         print("WAIT: index error=" + repr(error))
 else:
-    weights = [p for p in list(root.rglob("*.safetensors")) +
-               list(root.rglob("pytorch_model*.bin"))
-               if p.is_file() and p.stat().st_size > 0]
-    if not weights:
-        print("WAIT: no weight files")
+    incomplete = [p for p in root.rglob("*.incomplete") if p.is_file()]
+    if incomplete:
+        print("WAIT: incomplete files without a shard index=" + str(len(incomplete)))
     else:
-        print("READY:" + str(sum(p.stat().st_size for p in weights)))
+        weights = [p for p in list(root.rglob("*.safetensors")) +
+                   list(root.rglob("pytorch_model*.bin"))
+                   if p.is_file() and p.stat().st_size > 0]
+        if not weights:
+            print("WAIT: no weight files")
+        else:
+            print("READY:" + str(sum(p.stat().st_size for p in weights)))
 PY
 )
 
