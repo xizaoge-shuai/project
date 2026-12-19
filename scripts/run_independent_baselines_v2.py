@@ -16,8 +16,6 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from vllm import LLM, SamplingParams
-
 EXPECTED = {
     "gsm8k": 1319,
     "svamp": 300,
@@ -314,6 +312,8 @@ def metric_path(model_tag, dataset, method):
     return Path("outputs/metrics/independent_baselines_v2") / model_tag / f"{dataset}_{method}.json"
 
 def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
+    from vllm import SamplingParams
+
     out_fp = output_path(model_tag, dataset, method)
     out_fp.parent.mkdir(parents=True, exist_ok=True)
     done = set()
@@ -537,6 +537,8 @@ def main():
     print("model_tag =", args.model_tag)
     print("max_model_len =", args.max_model_len)
     print("gpu_memory_utilization =", args.gpu_memory_utilization)
+
+    from vllm import LLM
 
     llm = LLM(
         model=args.model_path,

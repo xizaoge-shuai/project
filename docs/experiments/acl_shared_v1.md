@@ -1,0 +1,30 @@
+# ACL shared-pool pilot
+
+Run from the repository root on one dedicated Linux instance per model tag.
+Use /usr/bin/python -u -m scripts.run_acl_shared --tag qwen7b, qwen3b, ds7b, or ds14b (one tag per command).
+Use --replace-pid PID only to retire the specific original 7-dataset, 5-method watcher child on that host.
+The command checks argv and cwd before sending TERM. It never kills workers separately.
+It waits up to 180 seconds for old engines and refuses to start on top of them.
+Old files are read only. An interrupted write can leave an invalid final line in the old matrix. Inspect old_inventory.json before reusing it.
+
+## Scope
+
+- Qwen Instruct 3B and 7B. The same 100 qids per dataset in the pilot, sampled by sorting SHA256("acl-42/"+dataset+"/"+sample_id). Stages of 8, 50 and 100 are nested. No accuracy-based stopping. Pass --limit 0 to extend to the complete splits later.
+- DeepSeek-R1-Distill-Qwen-7B. 50 paired MATH500 questions by default. Same prompts and seeds at 1024 and 8192 output tokens, T=0.6, top-p=0.95, three separate paths per cap. This isolates a budget change in a new protocol.
+- DeepSeek 14B. Inventory only. No model loaded.
+- --inventory checks old results without loading a model. --replay rebuilds reports from available complete stages with no vLLM dependency. Use --batch 1 for a smaller generation batch. Default is two questions per batch.
+- Raw per-question JSON, selection manifests, decisions and metrics live in outputs/acl_shared_v1/TAG/. Retain the raw records, runtime and logs. Never pool independent-run records with this study. Do not change the weights, templates or tokenizer between resume attempts.
+
+## Qwen protocol
+
+Render the existing CoT prompt with the model chat template. Initial paths use seeds 42, 101, 202 and T=0.2, top-p=0.9, max_tokens=1024. Each extra group draws four outputs from a single seeded sampling request at T=0.8 and top-p=0.95. Caps are 256 for GSM8K, 384 for SVAMP/ASDiv, 768 for MathQA and 1024 for MATH500. Seeds 303, 404 and 505 supply the 12 primary extras. A fourth group at seed 606 allows SC16 and perturbation analysis. Equal answers or texts remain draws, not duplicate question records.
+
+The scorer accepts an explicit final answer, #### or a boxed expression and uses normalized exact match. Unparsed outputs abstain in voting and count as incorrect when no answer remains. Ties in a plurality go to first occurrence. MATH500 exact match can undercount equivalent expressions. Raw texts support subsequent regrading. No history-derived oracle configurations, PCE, CLR or judge run in this fixed answer-only comparison.
+
+- initial3 is the initial plurality. Trigger when the three are not unanimously valid and equal.
+- merge votes over the three initial answers plus 12 confirmations on triggered questions.
+- guard considers a unique leading valid confirmation answer with at least three votes from at least two seed groups, at least one vote ahead of the current answer. A current answer with two initial supporters is protected unless the challenger has at least eight votes. This is a fixed controlled variant, not the full historical controller.
+- scK is ordinary plurality on the first K extra paths alone. It has a different decoding budget from initial3. Report the generated-token curve explicitly. Linear SC interpolation is restricted to the observed cost range. No matched latency is asserted.
+- The 200 replays randomly choose three of four groups without replacement per question per draw. The interval is conditional on these saved draws, not the variance of independent model runs.
+
+For each method, the reference for fixed/broken, paired bootstrap (10,000 question resamples of the three-valued accuracy difference, seed 42) and two-sided exact McNemar is initial3, or the short cap on DS7B. An additional comparison pairs guard directly with merge. Individual p-values are unadjusted. Initially unparsed fixes are a format proxy, not proof of truncation. Replay costs are logical prefix costs (one prompt per requested group, output tokens for the chosen paths). Physical pool totals and amortized batch seconds include all generations. Neither estimates single-query latency. These pilots do not establish cross-fitted results, PCE transfer, RASC performance or full factorial ablations.
