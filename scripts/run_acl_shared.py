@@ -7,6 +7,8 @@ DS7B runs a separate paired MATH500 length comparison. Old outputs are read only
 """
 import argparse
 import collections
+from contextlib import ExitStack
+import errno
 import fcntl
 import hashlib
 import json
@@ -15,6 +17,7 @@ import os
 from pathlib import Path
 import random
 import re
+import select as io_select
 import signal
 import statistics
 import time
@@ -109,28 +112,133 @@ def running():
             continue
 
 
-def handoff(tag, pid):
-    """Only signal an explicitly named, verified, original full matrix process."""
-    if pid is not None:
-        if pid <= 1 or pid == os.getpid():
-            raise ValueError("Unsafe PID")
-        proc = Path("/proc") / str(pid)
-        args = dict(running()).get(pid)
-        if args:
-            want = ["/usr/bin/python", "-u", "scripts/run_independent_baselines_v2.py",
-                    "--model-tag", tag, "--model-path", "/root/autodl-tmp/models/" + MODELS[tag],
-                    "--datasets", "gsm8k", "svamp", "asdiv", "math500", "mathqa", "bbh_logical5",
-                    "bbh_formal", "--methods", "direct1", "cot1", "sc8", "bon8", "beam4",
-                    "--max-model-len", "4096", "--gpu-memory-utilization",
-                    "0.78" if tag == "ds14b" else "0.60", "--batch-direct", "8"]
-            if args != want or (proc / "cwd").resolve() != Path.cwd():
-                raise RuntimeError(f"PID {pid} changed or wrong machine; no signal sent")
+def matrix_args(tag):
+    return ["/usr/bin/python", "-u", "scripts/run_independent_baselines_v2.py",
+            "--model-tag", tag, "--model-path", "/root/autodl-tmp/models/" + MODELS[tag],
+            "--datasets", "gsm8k", "svamp", "asdiv", "math500", "mathqa", "bbh_logical5",
+            "bbh_formal", "--methods", "direct1", "cot1", "sc8", "bon8", "beam4",
+            "--max-model-len", "4096", "--gpu-memory-utilization",
+            "0.78" if tag == "ds14b" else "0.60", "--batch-direct", "8"]
+
+
+def proc_info(pid):
+    """Identity excludes PPID, which changes when a parent exits."""
+    p = Path("/proc") / str(pid)
+    try:
+        fields = (p / "stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] in ("Z", "X"):
+            return None
+        args = (p / "cmdline").read_bytes().decode(errors="replace").rstrip("\0").split("\0")
+        return (fields[19], (p / "cwd").resolve(strict=True), args), int(fields[1])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def prior_orphan(tag, pid, engine, ppid):
+    # A reparented core should still have its original watcher log open.
+    log = Path("outputs/logs/acl_baseline_matrix") / (tag + ".log")
+    for fd in ("1", "2"):
+        try:
+            if (Path("/proc") / str(engine) / "fd" / fd).samefile(log):
+                return True
+        except OSError:
+            pass
+    # Some runtimes redirect stdio. Require an earlier failed handoff for this pair.
+    previous = Path("outputs/logs/acl_shared_v1") / (tag + ".log")
+    if ppid != 1 or not previous.is_file():
+        return False
+    marker = f"[HANDOFF] stopping previous matrix {tag} {pid}"
+    tail = previous.read_text(errors="replace").rsplit(marker, 1)
+    return len(tail) == 2 and f"[WAIT] existing runner/engine [{engine}]" in tail[1]
+
+
+def pin_target(stack, pid):
+    if pid is None:
+        return None
+    if pid <= 1 or pid == os.getpid():
+        raise ValueError("Unsafe PID")
+    fd = None
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid)
+            stack.callback(os.close, fd)
+        except ProcessLookupError:
+            return None
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.EPERM, errno.EINVAL):
+                raise
+    info = proc_info(pid)
+    if info is None:
+        return None
+    identity, parent = info
+    if identity[1] != Path.cwd():
+        raise RuntimeError(f"Wrong project directory for PID {pid}")
+    return pid, fd, identity, parent
+
+
+def send_target(target, sig):
+    pid, fd, identity, _ = target
+    current = proc_info(pid)
+    if current is None:
+        return False
+    if current[0] != identity:
+        raise RuntimeError(f"Identity changed for PID {pid}, refusing signal")
+    print("[SIGNAL]", pid, sig.name, flush=True)
+    try:
+        if fd is None:
+            os.kill(pid, sig)
+        else:
+            signal.pidfd_send_signal(fd, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_gone(target, seconds):
+    # argv can disappear during teardown before the kernel reaps the process.
+    # Wait for exit independently of argv. Re-check all fields before escalation.
+    pid, fd, identity, _ = target
+    if fd is not None:
+        poll = io_select.poll()
+        poll.register(fd, io_select.POLLIN)
+        return bool(poll.poll(seconds * 1000))
+    for _ in range(seconds * 4):
+        info = proc_info(pid)
+        if info is None or info[0][0] != identity[0]:
+            return True
+        time.sleep(.25)
+    info = proc_info(pid)
+    return info is None or info[0][0] != identity[0]
+
+
+def handoff(tag, pid, engine=None):
+    """Verify both targets before stopping either. Never signal a process group."""
+    if engine is not None and (pid is None or pid == engine):
+        raise ValueError("Supply distinct original matrix and EngineCore PIDs")
+    with ExitStack() as stack:
+        runner = pin_target(stack, pid)
+        core = pin_target(stack, engine)
+        if runner and runner[2][2] != matrix_args(tag):
+            raise RuntimeError(f"PID {pid} changed or wrong machine; no signal sent")
+        if core:
+            if core[2][2][0].strip() != "VLLM::EngineCore":
+                raise RuntimeError(f"PID {engine} is not the expected EngineCore")
+            if not (core[3] == pid if runner else prior_orphan(tag, pid, engine, core[3])):
+                raise RuntimeError(f"Cannot link EngineCore {engine} to {tag} matrix {pid}")
+        if runner:
             print("[HANDOFF] stopping previous matrix", tag, pid, flush=True)
-            os.kill(pid, signal.SIGTERM)
+            send_target(runner, signal.SIGTERM)
+            if core and not wait_gone(runner, 20):
+                raise RuntimeError("Matrix still running, leaving its engine alone")
+        if core and send_target(core, signal.SIGTERM) and not wait_gone(core, 12):
+            send_target(core, signal.SIGKILL)
+            if not wait_gone(core, 10):
+                raise RuntimeError(f"EngineCore {engine} still present, no new GPU load")
     for _ in range(90):
         busy = [i for i, a in running() if any(x.endswith("/run_independent_baselines_v2.py") for x in a)
                 or a[0].startswith(("VLLM::EngineCore", "VLLM::Worker"))]
         if not busy:
+            print("[HANDOFF COMPLETE] No previous runner or engine found", flush=True)
             return
         print("[WAIT] existing runner/engine", busy, flush=True)
         time.sleep(2)
@@ -403,10 +511,13 @@ def run_locked(args, tag, tagdir):
             tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
             tok.apply_chat_template([{"role": "user", "content": "Test"}], tokenize=True, add_generation_prompt=True)
             print("[PREFLIGHT]", vllm.__version__, model_dir, flush=True)
+    engine = getattr(args, "replace_engine_pid", None)
+    if engine is not None and args.replace_pid is None:
+        raise ValueError("--replace-engine-pid requires --replace-pid")
     if args.replay and args.replace_pid is not None:
         raise ValueError("Offline replay cannot stop a live job")
     if args.replace_pid is not None or not (args.replay or inventory_only):
-        handoff(tag, args.replace_pid)
+        handoff(tag, args.replace_pid, engine)
     old_summary(tag)
     if inventory_only:
         print("[INVENTORY COMPLETE] No new model loaded.", flush=True)
@@ -473,6 +584,8 @@ if __name__ == "__main__":
     parser.add_argument("--limit", type=int, help="per dataset, 0 for full; default 100 Qwen or 50 DS7B")
     parser.add_argument("--batch", type=int, default=2, help="questions per batch")
     parser.add_argument("--replace-pid", type=int, help="TERM only the verified original full matrix PID")
+    parser.add_argument("--replace-engine-pid", type=int,
+                        help="also retire this verified EngineCore (TERM then KILL after 12s)")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--replay", action="store_true", help="read existing checkpoints without GPU")
     action.add_argument("--inventory", action="store_true", help="summarize old outputs only")

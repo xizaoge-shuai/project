@@ -3,7 +3,9 @@
 Run from the repository root on one dedicated Linux instance per model tag.
 Use /usr/bin/python -u -m scripts.run_acl_shared --tag qwen7b, qwen3b, ds7b, or ds14b (one tag per command).
 Use --replace-pid PID only to retire the specific original 7-dataset, 5-method watcher child on that host.
-The command checks argv and cwd before sending TERM. It never kills workers separately.
+For a dedicated single-engine matrix, record the runner PID and the PID of its direct VLLM::EngineCore child with ps -eo pid,ppid,etime,args before switching. Add --replace-engine-pid ENGINE_PID to --replace-pid RUNNER_PID to retire that core as well. Both IDs are local to the original machine.
+The command verifies the original runner command, working directory and child relationship before sending TERM. When the parent is already gone, the core must still belong to the project and point to the model-specific watcher log, or be reparented to PID 1 with matching HANDOFF and WAIT lines in outputs/logs/acl_shared_v1/TAG.log. Retain that log across retries.
+After the matrix exits, the specified core receives TERM, followed by KILL only if the same process remains after 12 seconds. No other engine or worker is signaled. Omitting the engine option keeps the original runner-only behavior.
 It waits up to 180 seconds for old engines and refuses to start on top of them.
 Old files are read only. An interrupted write can leave an invalid final line in the old matrix. Inspect old_inventory.json before reusing it.
 

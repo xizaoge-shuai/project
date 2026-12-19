@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+from contextlib import ExitStack
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,19 +40,82 @@ class TestShared(unittest.TestCase):
         return m.generate_batch(FakeLLM(), Tokenizer(), tag, ds, rows(2), 12288, NS)
 
     def test_handoff(self):
-        i = os.getpid()+123
-        args = ("/usr/bin/python -u scripts/run_independent_baselines_v2.py --model-tag qwen3b "
-                "--model-path /root/autodl-tmp/models/Qwen2.5-3B-Instruct --datasets gsm8k svamp asdiv "
-                "math500 mathqa bbh_logical5 bbh_formal --methods direct1 cot1 sc8 bon8 beam4 "
-                "--max-model-len 4096 --gpu-memory-utilization 0.60 --batch-direct 8").split()
-        with patch.object(m, "running", return_value=[(i,args)]), patch.object(m.os, "kill") as kill:
+        runner = (101, None, ("100", Path.cwd(), m.matrix_args("qwen3b")), 10)
+        core = (102, None, ("200", Path.cwd(), ["VLLM::EngineCore"]), 101)
+        with patch.object(m, "pin_target", side_effect=[runner, core]), patch.object(m, "send_target") as send:
             with self.assertRaises(RuntimeError):
-                m.handoff("qwen7b", i)
+                m.handoff("qwen7b", 101, 102)
+            send.assert_not_called()
+        with patch.object(m, "pin_target", side_effect=[runner, core]), patch.object(m, "send_target") as send, \
+                patch.object(m, "running", return_value=[]), patch.object(m, "wait_gone", side_effect=[True, False, True]):
+            m.handoff("qwen3b", 101, 102)
+            self.assertEqual([c.args for c in send.call_args_list],
+                             [(runner, m.signal.SIGTERM), (core, m.signal.SIGTERM), (core, m.signal.SIGKILL)])
+
+    def test_orphan_from_prior_handoff(self):
+        log = Path("outputs/logs/acl_shared_v1/qwen3b.log")
+        log.parent.mkdir(parents=True)
+        log.write_text("[HANDOFF] stopping previous matrix qwen3b 101\n[WAIT] existing runner/engine [102]\n")
+        self.assertTrue(m.prior_orphan("qwen3b", 101, 102, 1))
+        self.assertFalse(m.prior_orphan("qwen3b", 101, 103, 1))
+        self.assertFalse(m.prior_orphan("qwen3b", 100, 102, 1))
+        self.assertFalse(m.prior_orphan("qwen3b", 101, 102, 22))
+        core = (102, None, ("200", Path.cwd(), ["VLLM::EngineCore"]), 1)
+        with patch.object(m, "pin_target", side_effect=[None, core]), patch.object(m, "send_target") as send, \
+                patch.object(m, "running", return_value=[]), patch.object(m, "wait_gone", return_value=True):
+            m.handoff("qwen3b", 101, 102)
+            send.assert_called_once_with(core, m.signal.SIGTERM)
+
+    def test_refuse_foreign_core_before_touching_parent(self):
+        runner = (101, None, ("100", Path.cwd(), m.matrix_args("qwen3b")), 10)
+        for name, parent in [("VLLM::Worker", 101), ("VLLM::EngineCore", 108)]:
+            core = (102, None, ("200", Path.cwd(), [name]), parent)
+            with patch.object(m, "pin_target", side_effect=[runner, core]), patch.object(m, "send_target") as send:
+                with self.assertRaises(RuntimeError):
+                    m.handoff("qwen3b", 101, 102)
+                send.assert_not_called()
+        with self.assertRaises(ValueError):
+            m.handoff("ds14b", None, 102)
+
+    def test_no_escalation_after_pid_reuse(self):
+        core = (102, None, ("200", Path.cwd(), ["VLLM::EngineCore"]), 1)
+        with patch.object(m, "proc_info", return_value=(("300", Path.cwd(), ["VLLM::EngineCore"]), 1)), \
+                patch.object(m.os, "kill") as kill:
+            with self.assertRaises(RuntimeError):
+                m.send_target(core, m.signal.SIGKILL)
             kill.assert_not_called()
-        with patch.object(m, "running", side_effect=[[(i,args)], []]), patch.object(m.os, "kill") as kill, \
-                patch.object(Path, "resolve", return_value=Path.cwd()):
-            m.handoff("qwen3b", i)
-            kill.assert_called_once_with(i, m.signal.SIGTERM)
+
+    def test_wait_during_teardown(self):
+        with subprocess.Popen(["sleep", "30"]) as child, ExitStack() as stack:
+            try:
+                pinned = m.pin_target(stack, child.pid)
+                self.assertFalse(m.wait_gone(pinned, 0))
+                self.assertTrue(m.send_target(pinned, m.signal.SIGTERM))
+                self.assertTrue(m.wait_gone(pinned, 2))
+                self.assertFalse(m.send_target(pinned, m.signal.SIGKILL))
+            finally:
+                child.kill()
+
+    def test_fallback_wait_handles_empty_argv(self):
+        core = (102, None, ("200", Path.cwd(), ["VLLM::EngineCore"]), 1)
+        with patch.object(m, "proc_info", side_effect=[(("200", Path.cwd(), [""]), 1), None]), \
+                patch.object(m.time, "sleep"):
+            self.assertTrue(m.wait_gone(core, 1))
+
+    def test_gone_ignores_stale_pid(self):
+        with patch.object(m, "pin_target", return_value=None), patch.object(m, "running", return_value=[]), \
+                patch.object(m, "send_target") as send:
+            m.handoff("qwen3b", 101, 102)
+            send.assert_not_called()
+
+    def test_no_engine_when_matrix_survives(self):
+        runner = (101, None, ("100", Path.cwd(), m.matrix_args("qwen3b")), 10)
+        core = (102, None, ("200", Path.cwd(), ["VLLM::EngineCore"]), 101)
+        with patch.object(m, "pin_target", side_effect=[runner, core]), patch.object(m, "send_target") as send, \
+                patch.object(m, "wait_gone", return_value=False):
+            with self.assertRaises(RuntimeError):
+                m.handoff("qwen3b", 101, 102)
+            send.assert_called_once_with(runner, m.signal.SIGTERM)
 
     def test_paired_cap(self):
         recs = self.records("ds7b","math500")
