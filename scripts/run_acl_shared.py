@@ -3,7 +3,7 @@
 The Qwen study measures answer-level confirmation with PCE/CLR/judge disabled.
 Each qid has three initial paths and four groups of four extra paths. Use
 groups 303/404/505 for the fixed comparison, with 606 reserved for sensitivity.
-DS7B runs a separate paired MATH500 length comparison. Old outputs are read only.
+DS7B and opt-in DS14B run paired MATH500 length comparisons. Old outputs are read only.
 """
 import argparse
 import collections
@@ -27,6 +27,7 @@ from scripts import run_independent_baselines_v2 as base
 MODELS = {"qwen3b": "Qwen2.5-3B-Instruct", "qwen7b": "Qwen2.5-7B-Instruct",
           "ds7b": "DeepSeek-R1-Distill-Qwen-7B", "ds14b": "DeepSeek-R1-Distill-Qwen-14B"}
 CAP = {"svamp": 384, "gsm8k": 256, "math500": 1024, "mathqa": 768, "asdiv": 384}
+PAIRED = {"ds7b", "ds14b"}
 INITIAL = (42, 101, 202)
 GROUPS = (303, 404, 505, 606)
 ROOT = Path("outputs/acl_shared_v1")
@@ -246,7 +247,7 @@ def handoff(tag, pid, engine=None):
 
 
 def specs(tag, ds):
-    if tag == "ds7b":
+    if tag in PAIRED:
         return [(str(cap), s, 1, .6, .95, cap) for cap in (1024, 8192) for s in INITIAL]
     return ([("initial", s, 1, .2, .9, 1024) for s in INITIAL] +
             [("pool", s, 4, .8, .95, CAP[ds]) for s in GROUPS])
@@ -342,7 +343,7 @@ def result(paths, ans=None):
 def replay(record):
     groups = record["groups"]
     qid = record["row"]["sample_id"]
-    if record["model"] == "ds7b":
+    if record["model"] in PAIRED:
         return {role: result([g["paths"][0] for g in groups if g["role"] == role])
                 for role in ("1024", "8192")}, []
     init = [g["paths"][0] for g in groups[:3]]
@@ -372,9 +373,134 @@ def score(pairs):
     return dict(fixed=f, broken=b, delta_pp=100*(f-b)/n, mcnemar_p=p, bootstrap95_pp=ci)
 
 
+def paired_metrics(decisions, baseline):
+    n = len(decisions)
+    metrics = {}
+    refs = [r["methods"][baseline] for r in decisions]
+    for name in decisions[0]["methods"]:
+        rows = [r["methods"][name] for r in decisions]
+        pc = score([(a["correct"], b["correct"]) for a, b in zip(refs, rows)])
+        changed = sum(a["answer"] != b["answer"] for a, b in zip(refs, rows))
+        invalid_fixed = sum(not a["answer"] and b["correct"] for a, b in zip(refs, rows))
+        wrong = sum(not a["correct"] for a in refs)
+        total = sum(x["paths"] for x in rows)
+        pc.update(accuracy=sum(x["correct"] for x in rows)/n, changed=changed,
+                  wrong_to_wrong=changed-pc["fixed"]-pc["broken"], initially_unparsed_fixed=invalid_fixed,
+                  parsed_wrong_fixed=pc["fixed"]-invalid_fixed,
+                  precision=pc["fixed"]/changed if changed else None,
+                  recall=pc["fixed"]/wrong if wrong else None,
+                  f1=2*pc["fixed"]/(changed+wrong) if changed+wrong else None,
+                  unparsed=sum(not x["answer"] for x in rows)/n,
+                  generated_tokens_per_q=sum(x["generated"] for x in rows)/n,
+                  prompt_tokens_per_q=(sum(x["prompt"] for x in rows)/n
+                                       if all(x["prompt"] is not None for x in rows) else None),
+                  replay_requests_per_q=sum(x["requests"] for x in rows)/n,
+                  harm=pc["broken"]/changed if changed else None,
+                  safe_p=pc["fixed"]/(pc["fixed"]+pc["broken"]) if pc["fixed"]+pc["broken"] else None,
+                  paths_per_q=total/n, length_rate=sum(x["cut"] for x in rows)/total)
+        pc["fixed_with_reference_length_stop"] = sum(
+            not a["correct"] and b["correct"] and a["cut"] > 0 for a, b in zip(refs, rows))
+        metrics[name] = pc
+    return metrics
+
+
+def gsm8k_decisions(tag, method, source):
+    """Read independent v2 rows. Only SC prefixes use the eight archived draws."""
+    data, pools = {}, {}
+    path = base.output_path(tag, "gsm8k", method)
+    width = 8 if method == "sc8" else 1
+    with path.open("rb") as stream:
+        for line in stream:
+            row = json.loads(line)
+            qid = row["sample_id"]
+            if (qid in data or qid not in source or
+                    (row["model"], row["dataset"], row["method"]) != (tag, "gsm8k", method)):
+                raise ValueError(f"Unexpected or duplicate {method} ID {qid}")
+            if any(row[k] != source[qid][k] for k in ("question", "gold_answer")):
+                raise ValueError(f"Source mismatch at {method}/{qid}")
+            paths = row["candidates"]
+            if (len(paths) != width or any(p["tokens"] < 0 for p in paths)
+                    or sum(p["tokens"] for p in paths) != row["total_generated_tokens"]):
+                raise ValueError(f"Invalid candidate count or token sum at {method}/{qid}")
+            per_q = {}
+            for k in ((1, 2, 3, 4, 6, 8) if width == 8 else (1,)):
+                prefix = paths[:k]
+                answer = (base.majority_answer([x["answer"] for x in prefix], "gsm8k")
+                          if width == 8 else prefix[0]["answer"])
+                normalized = base.normalize_answer(answer, "gsm8k")
+                correct = base.is_correct(answer, row["gold_answer"], "gsm8k")
+                if k == width and (normalized != row["normalized_prediction"] or correct is not row["correct"]):
+                    raise ValueError(f"Archived scorer mismatch at {method}/{qid}")
+                name = f"sc{k}" if width == 8 else method
+                item = result(prefix, normalized)
+                item.update(correct=correct, prompt=row.get("prompt_tokens"), requests=1,
+                            observed_seconds=row.get("elapsed_seconds") if k == width else None)
+                per_q[name] = item
+            data[qid] = per_q
+            if width == 8:
+                pools[qid] = ([base.normalize_answer(c["answer"], "gsm8k") for c in paths],
+                              base.normalize_answer(row["gold_answer"], "gsm8k"))
+    return data, pools
+
+
+def subset_stability(pools):
+    """Conditional variability with fixed stored trajectories, no fresh model runs."""
+    correct = {k: [0]*200 for k in (3, 4, 6)}
+    for qid, (answers, gold) in pools.items():
+        rng = random.Random(digest("gsm8k-sc42/" + qid))
+        for i in range(200):
+            draw = rng.sample(answers, 8)
+            for k, counts in correct.items():
+                votes = collections.Counter(a for a in draw[:k] if a)
+                counts[i] += int(bool(votes) and votes.most_common(1)[0][0] == gold)
+    return {f"sc{k}": dict(mean=statistics.mean(xs)/len(pools), sd=statistics.stdev(xs)/len(pools))
+            for k, xs in correct.items()}
+
+
+def replay_gsm8k(tag):
+    rows = base.load_dataset_rows("gsm8k")
+    source = {r["sample_id"]: r for r in rows}
+    if len(source) != len(rows) or len(source) != base.EXPECTED["gsm8k"]:
+        raise ValueError("GSM8K has missing or duplicate IDs")
+    direct, _ = gsm8k_decisions(tag, "direct1", source)
+    cot, _ = gsm8k_decisions(tag, "cot1", source)
+    if direct.keys() != source.keys() or cot.keys() != source.keys():
+        raise ValueError("Single-call outputs do not cover all GSM8K IDs")
+
+    def report(label, subset, sc=None, pools=None):
+        decisions = [dict(qid=q, methods={**direct[q], **cot[q], **(sc[q] if sc else {})})
+                     for q in subset]
+        n = len(decisions)
+        if not n:
+            raise ValueError("No archived SC8 predictions")
+        metrics = paired_metrics(decisions, "cot1")
+        for name, stats in metrics.items():
+            times = [r["methods"][name]["observed_seconds"] for r in decisions]
+            stats["amortized_seconds_per_q"] = (statistics.mean(times)
+                                                 if all(t is not None for t in times) else None)
+        summary = dict(model=tag, dataset="gsm8k", protocol="independent_baselines_v2",
+                       reference="cot1", n=n, expected_full=len(source),
+                       scope="full" if n == len(source) else "observed_subset",
+                       selection="all IDs" if sc is None else "all saved SC8 IDs, not randomly sampled",
+                       sc_prefixes="ordered SC8 candidates, no extra generation" if sc else None,
+                       qids_hash=digest(dumps(list(subset))), methods=metrics)
+        if pools:
+            summary["conditional_random_subsets_200"] = subset_stability(pools)
+            summary["sc8_vs_sc3"] = score([(r["methods"]["sc3"]["correct"], r["methods"]["sc8"]["correct"])
+                                           for r in decisions])
+        out = ROOT / tag / "gsm8k"
+        save(out / f"decisions_{label}_{n}.json", decisions)
+        save(out / f"summary_{label}_{n}.json", summary)
+        print("[GSM8K]", label, n, {k: round(v["accuracy"], 5) for k, v in metrics.items()}, flush=True)
+
+    report("singles", source)
+    sc, pools = gsm8k_decisions(tag, "sc8", source)
+    report("paired", [qid for qid in source if qid in sc], sc, pools)
+
+
 def summarize(tag, ds, records, n):
     out = ROOT / tag / ds
-    baseline = "1024" if tag == "ds7b" else "initial3"
+    baseline = "1024" if tag in PAIRED else "initial3"
     decisions = []
     resamples = [0]*200
     for rec in records:
@@ -385,7 +511,7 @@ def summarize(tag, ds, records, n):
         for name, d in methods.items():
             d["correct"] = d["answer"] == gold
             groups = rec["groups"]
-            if tag == "ds7b":
+            if tag in PAIRED:
                 used = [g for g in groups if g["role"] == name]
             elif name.startswith("sc"):
                 used = groups[3:3+math.ceil(d["paths"]/4)]
@@ -405,29 +531,15 @@ def summarize(tag, ds, records, n):
                        generated_tokens=sum(p["tokens"] for r in records for g in r["groups"] for p in g["paths"]),
                        prompt_tokens=sum(g["prompt_tokens"] for r in records for g in r["groups"])),
                    methods={})
-    refs = [r["methods"][baseline] for r in decisions]
-    for name in decisions[0]["methods"]:
-        rows = [r["methods"][name] for r in decisions]
-        pc = score([(a["correct"], b["correct"]) for a, b in zip(refs, rows)])
-        changed = sum(a["answer"] != b["answer"] for a, b in zip(refs, rows))
-        invalid_fixed = sum(not a["answer"] and b["correct"] for a, b in zip(refs, rows))
-        wrong = sum(not a["correct"] for a in refs)
-        total = sum(x["paths"] for x in rows)
-        pc.update(accuracy=sum(x["correct"] for x in rows)/n, changed=changed,
-                  wrong_to_wrong=changed-pc["fixed"]-pc["broken"], initially_unparsed_fixed=invalid_fixed,
-                  parsed_wrong_fixed=pc["fixed"]-invalid_fixed,
-                  precision=pc["fixed"]/changed if changed else None,
-                  recall=pc["fixed"]/wrong if wrong else None,
-                  f1=2*pc["fixed"]/(changed+wrong) if changed+wrong else None,
-                  unparsed=sum(not x["answer"] for x in rows)/n,
-                  generated_tokens_per_q=sum(x["generated"] for x in rows)/n,
-                  prompt_tokens_per_q=sum(x["prompt"] for x in rows)/n,
-                  replay_requests_per_q=sum(x["requests"] for x in rows)/n,
-                  harm=pc["broken"]/changed if changed else None,
-                  safe_p=pc["fixed"]/(pc["fixed"]+pc["broken"]) if pc["fixed"]+pc["broken"] else None,
-                  paths_per_q=total/n, length_rate=sum(x["cut"] for x in rows)/total)
-        summary["methods"][name] = pc
-    if tag != "ds7b":
+    summary["methods"] = paired_metrics(decisions, baseline)
+    if tag in PAIRED:
+        for role, metrics in summary["methods"].items():
+            rates = [sum(g["paths"][0]["correct"] for r in records for g in r["groups"]
+                         if g["role"] == role and g["seed"] == seed) / n for seed in INITIAL]
+            metrics["single_path_by_seed"] = dict(zip(map(str, INITIAL), rates))
+            metrics["single_path_mean"] = statistics.mean(rates)
+            metrics["single_path_sd"] = statistics.stdev(rates)
+    if tag not in PAIRED:
         import numpy as np
         dist = np.array(resamples, dtype=float)/n
         summary["guard_three_of_four_groups_200_replays"] = dict(
@@ -493,14 +605,25 @@ def run(args):
 
 
 def run_locked(args, tag, tagdir):
-    inventory_only = tag == "ds14b" or args.inventory
-    limit = args.limit if args.limit is not None else (50 if tag == "ds7b" else 100)
+    pilot = getattr(args, "ds14b_pilot", False)
+    if pilot and tag != "ds14b":
+        raise ValueError("--ds14b-pilot requires --tag ds14b")
+    if pilot and (args.replace_pid is not None or getattr(args, "replace_engine_pid", None) is not None):
+        raise ValueError("DS14B pilot cannot interrupt running jobs")
+    inventory_only = (tag == "ds14b" and not pilot) or args.inventory
+    limit = args.limit if args.limit is not None else (50 if tag in PAIRED else 100)
     if limit < 0 or args.batch < 1:
         raise ValueError("Invalid limit or batch")
     model_dir = Path("/root/autodl-tmp/models") / MODELS[tag]
     data = {}
+    if pilot:
+        # Existing independent predictions are processed first, even on a CPU-only host.
+        try:
+            replay_gsm8k(tag)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, AttributeError) as exc:
+            print("[GSM8K WARNING] Replay incomplete:", repr(exc), flush=True)
     if not inventory_only:
-        for ds in (["math500"] if tag == "ds7b" else CAP):
+        for ds in (["math500"] if tag in PAIRED else CAP):
             data[ds] = select(base.load_dataset_rows(ds), ds, limit)
         if not args.replay:
             if not (model_dir / "config.json").is_file():
@@ -518,11 +641,13 @@ def run_locked(args, tag, tagdir):
         raise ValueError("Offline replay cannot stop a live job")
     if args.replace_pid is not None or not (args.replay or inventory_only):
         handoff(tag, args.replace_pid, engine)
-    old_summary(tag)
+    if not pilot:
+        old_summary(tag)
     if inventory_only:
         print("[INVENTORY COMPLETE] No new model loaded.", flush=True)
         return
-    max_len = 12288 if tag == "ds7b" else 4096
+    max_len = 12288 if tag in PAIRED else 4096
+    gpu_util = .78 if tag == "ds14b" else .60
     model = None
     for ds, rows in data.items():
         manifest = dict(tag=tag, protocol=PROTOCOL, dataset=ds,
@@ -537,7 +662,8 @@ def run_locked(args, tag, tagdir):
         if not args.replay:
             save(manifest_path, manifest)
     # Cover every dataset before expanding. A smaller pilot is never labeled full.
-    stages = sorted({8, 50, 100} | {len(rows) for rows in data.values()})
+    milestones = {8, 20, 50} if pilot else {8, 50, 100}
+    stages = sorted(milestones | {len(rows) for rows in data.values()})
     for size in stages:
         for ds, rows in data.items():
             if size > len(rows):
@@ -557,12 +683,12 @@ def run_locked(args, tag, tagdir):
             if pending and model is None:
                 print("[LOAD]", tag, "context", max_len, flush=True)
                 model = LLM(model=str(model_dir), tensor_parallel_size=1, max_model_len=max_len,
-                            gpu_memory_utilization=.60, dtype="auto", enforce_eager=True,
+                            gpu_memory_utilization=gpu_util, dtype="auto", enforce_eager=True,
                             trust_remote_code=True)
                 tokenizer = tok
                 save(tagdir / "runtime.json", dict(vllm=vllm.__version__, max_model_len=max_len,
                      model_config_hash=digest((model_dir / "config.json").read_text()),
-                     batch=args.batch, model_path=str(model_dir)))
+                     batch=args.batch, model_path=str(model_dir), gpu_memory_utilization=gpu_util))
             for start in range(0, len(pending), args.batch):
                 batch = pending[start:start+args.batch]
                 print("[GENERATE]", tag, ds, "stage", n, "batch", len(batch), flush=True)
@@ -581,7 +707,9 @@ def run_locked(args, tag, tagdir):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", choices=MODELS, required=True)
-    parser.add_argument("--limit", type=int, help="per dataset, 0 for full; default 100 Qwen or 50 DS7B")
+    parser.add_argument("--ds14b-pilot", action="store_true",
+                        help="opt in to GSM8K offline replay and the paired DS14B MATH500 pilot")
+    parser.add_argument("--limit", type=int, help="per dataset, 0 for full; default 100 Qwen or 50 DeepSeek")
     parser.add_argument("--batch", type=int, default=2, help="questions per batch")
     parser.add_argument("--replace-pid", type=int, help="TERM only the verified original full matrix PID")
     parser.add_argument("--replace-engine-pid", type=int,

@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from contextlib import ExitStack
 import tempfile
 import unittest
@@ -86,8 +87,11 @@ class TestShared(unittest.TestCase):
             kill.assert_not_called()
 
     def test_wait_during_teardown(self):
-        with subprocess.Popen(["sleep", "30"]) as child, ExitStack() as stack:
+        # Wait for exec to finish populating /proc/PID/cmdline before pinning.
+        cmd = [sys.executable, "-u", "-c", "import time; print('ready'); time.sleep(30)"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child, ExitStack() as stack:
             try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
                 pinned = m.pin_target(stack, child.pid)
                 self.assertFalse(m.wait_gone(pinned, 0))
                 self.assertTrue(m.send_target(pinned, m.signal.SIGTERM))
@@ -126,6 +130,64 @@ class TestShared(unittest.TestCase):
         res = json.loads((m.ROOT/"ds7b/math500/summary_2.json").read_text())
         self.assertEqual(res["methods"]["8192"]["paths_per_q"],3)
         self.assertEqual(res["methods"]["8192"]["mcnemar_p"],1)
+
+    def test_ds14b_opt_in_and_resume(self):
+        args = NS(tag="ds14b", inventory=False, replay=False, limit=50, batch=1, replace_pid=None)
+        with patch.object(m.base, "load_dataset_rows", side_effect=AssertionError):
+            m.run(args)
+        self.assertTrue((m.ROOT/"ds14b/old_inventory.json").exists())
+        args.ds14b_pilot = True
+        args.replay = True
+        self.assertEqual(m.specs("ds14b","math500"), m.specs("ds7b","math500"))
+        data = rows(60)
+        chosen = m.select(data, "math500", 50)
+        recs = m.generate_batch(FakeLLM(),Tokenizer(),"ds14b","math500",chosen,12288,NS)
+        for rec in recs:
+            m.save(m.checkpoint("ds14b","math500",rec["row"]),rec)
+        with patch.object(m.base, "load_dataset_rows", return_value=data), patch.object(m,"replay_gsm8k"):
+            m.run(args)
+        for n in (8, 20, 50):
+            s = json.loads((m.ROOT/f"ds14b/math500/summary_{n}.json").read_text())
+            self.assertEqual(s["qids_hash"],m.digest(m.dumps([r["sample_id"] for r in chosen[:n]])))
+            self.assertEqual(s["methods"]["8192"]["single_path_sd"],0)
+            self.assertEqual(s["methods"]["1024"]["paths_per_q"],3)
+            self.assertEqual(s["reference"],"1024")
+            self.assertEqual(s["scope"],"pilot")
+        args.replace_pid = 123
+        with self.assertRaises(ValueError):
+            m.run(args)
+
+    def test_old_ds14b_gsm8k_pair_by_id(self):
+        data = rows(3)
+        for method in ("direct1","cot1","sc8"):
+            path = m.base.output_path("ds14b","gsm8k",method)
+            width = 8 if method == "sc8" else 1
+            for row in (data[2:] if width == 8 else data):
+                ans = "0" if method=="cot1" and row["sample_id"]=="q2" else "7"
+                choices = [dict(answer=ans, tokens=5, finish_reason="stop") for _ in range(width)]
+                if width == 8:
+                    choices[0]["answer"] = "0"
+                m.base.write_jsonl(path,[dict(**row, method=method, model="ds14b",dataset="gsm8k",
+                    total_generated_tokens=width*5,candidates=choices,elapsed_seconds=4,
+                    correct=ans=="7",normalized_prediction=ans)])
+        old = path.read_bytes()
+        with patch.object(m.base, "load_dataset_rows", return_value=data), patch.dict(m.base.EXPECTED,gsm8k=3):
+            m.replay_gsm8k("ds14b")
+            self.assertEqual(old,path.read_bytes())
+            out = m.ROOT/"ds14b/gsm8k"
+            s = json.loads((out/"summary_paired_1.json").read_text())
+            self.assertEqual(s["scope"],"observed_subset")
+            self.assertEqual(s["methods"]["cot1"]["accuracy"],0)
+            self.assertEqual(s["methods"]["sc1"]["accuracy"],0)
+            self.assertEqual(s["methods"]["sc8"]["fixed"],1)
+            self.assertEqual(s["methods"]["sc4"]["generated_tokens_per_q"],20)
+            self.assertIsNone(s["methods"]["sc4"]["amortized_seconds_per_q"])
+            self.assertEqual(s["methods"]["sc8"]["amortized_seconds_per_q"],4)
+            self.assertEqual(s["conditional_random_subsets_200"]["sc3"]["mean"],1)
+            self.assertTrue((out/"summary_singles_3.json").is_file())
+            path.write_bytes(old+old)
+            with self.assertRaisesRegex(ValueError,"duplicate"):
+                m.replay_gsm8k("ds14b")
 
     def test_deterministic_and_complete(self):
         self.assertEqual(m.select(rows(200),"svamp",8),m.select(rows(200)[::-1],"svamp",100)[:8])

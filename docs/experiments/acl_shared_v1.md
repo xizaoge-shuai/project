@@ -13,9 +13,19 @@ Old files are read only. An interrupted write can leave an invalid final line in
 
 - Qwen Instruct 3B and 7B. The same 100 qids per dataset in the pilot, sampled by sorting SHA256("acl-42/"+dataset+"/"+sample_id). Stages of 8, 50 and 100 are nested. No accuracy-based stopping. Pass --limit 0 to extend to the complete splits later.
 - DeepSeek-R1-Distill-Qwen-7B. 50 paired MATH500 questions by default. Same prompts and seeds at 1024 and 8192 output tokens, T=0.6, top-p=0.95, three separate paths per cap. This isolates a budget change in a new protocol.
-- DeepSeek 14B. Inventory only. No model loaded.
+- DeepSeek 14B defaults to inventory only. Add `--ds14b-pilot` to enable the supplementary run below.
 - --inventory checks old results without loading a model. --replay rebuilds reports from available complete stages with no vLLM dependency. Use --batch 1 for a smaller generation batch. Default is two questions per batch.
 - Raw per-question JSON, selection manifests, decisions and metrics live in outputs/acl_shared_v1/TAG/. Retain the raw records, runtime and logs. Never pool independent-run records with this study. Do not change the weights, templates or tokenizer between resume attempts.
+
+## DeepSeek 14B supplementary run
+
+From the project root, run `/usr/bin/python -u -m scripts.run_acl_shared --tag ds14b --ds14b-pilot --batch 1 --limit 50` on the dedicated 14B machine. No other job is signaled. Generation uses 0.78 GPU memory utilization and 12,288 context tokens. The 8, 20 and 50 question stages are nested prefixes of the same ranked MATH500 IDs used by DS7B. Compare the 50-question qids_hash across hosts before comparing models. Each question uses seeds 42, 101 and 202 at both 1,024 and 8,192 output tokens. The primary metric is three-path plurality for each cap. Single-path mean and sample SD summarize those three seeds. A length stop on a corrected question is descriptive and does not establish causation.
+
+The command first reads GSM8K independent v2 predictions. With `--inventory` it performs only this offline part. With `--replay` it also rebuilds complete MATH500 stages without starting a model. The offline phase checks unique IDs, questions, labels, completions, token totals and the original scores. A warning identifies any failed check and permits the independent MATH500 job to continue. Outputs are under `outputs/acl_shared_v1/ds14b/`.
+
+- `gsm8k/summary_singles_1319.json` compares Direct1 and CoT1 over the complete split.
+- `gsm8k/summary_paired_N.json` restricts all methods to the saved SC8 IDs. SC1/2/3/4/6/8 use ordered candidate prefixes and the original plurality rule. Only Direct1, CoT1 and SC8 have observed amortized times. The 200 resamples of 3, 4 or 6 draws without replacement measure variability conditional on the stored eight paths. This interrupted subset does not estimate the missing outcomes. The baseline for changes is CoT1, with a separate SC8 versus SC3 comparison.
+- `math500/summary_N.json` compares budgets within the new chat protocol. Each complete question has a separate raw checkpoint. Rerunning the same invocation validates and skips completed questions. Keep these pilot results separate from historical GSM8K, full-split tables and PCE transfer results.
 
 ## Qwen protocol
 
