@@ -595,8 +595,261 @@ def checkpoint(tag, ds, row):
     return ROOT / tag / ds / "raw" / (digest(row["sample_id"]) + ".json")
 
 
+MATRIX = Path("outputs/acl_matrix_v2")
+METHODS = ("direct1", "cot1", "sc8", "bon8", "beam4")
+DATASETS = ("svamp", "math500", "mathqa", "asdiv", "bbh_logical5", "bbh_formal", "gsm8k")
+
+
+def matrix_busy():
+    for pid, argv in running():
+        if pid == os.getpid() or "--matrix-status" in argv:
+            continue
+        if (argv[0].startswith(("VLLM::EngineCore", "VLLM::Worker"))
+                or any(Path(s).name in ("run_independent_baselines_v2.py", "run_acl_shared.py")
+                       or s in ("scripts.run_independent_baselines_v2", "scripts.run_acl_shared")
+                       for s in argv[:5])):
+            yield pid
+
+
+def matrix_inventory(tag, repair=False):
+    data, cells, errors = {}, {}, {}
+    for ds in DATASETS:
+        try:
+            data[ds] = select(base.load_dataset_rows(ds), ds, 0)
+        except Exception as exc:
+            print("[DATA FAILED]", ds, repr(exc), flush=True)
+            for method in METHODS:
+                errors[ds,method] = repr(exc)
+            continue
+        for method in METHODS:
+            try:
+                cells[ds,method] = base.scan_predictions(data[ds], tag, ds, method, repair)
+                if base.metric_path(tag,ds,method).exists() and len(cells[ds,method]) != len(data[ds]):
+                    raise ValueError("Metrics exist without a full matching prediction file")
+            except Exception as exc:
+                errors[ds,method] = repr(exc)
+                print("[CELL FAILED]", ds, method, repr(exc), flush=True)
+    return data, cells, errors
+
+
+def matrix_report(tag, cells, errors, publish=False):
+    """Count a cell only when its unique IDs and persisted metrics agree."""
+    report, complete = {}, 0
+    print(f"[MATRIX] {tag} saved / expected. OK means verified predictions + metric.", flush=True)
+    for ds in DATASETS:
+        line = []
+        for method in METHODS:
+            key = ds, method
+            path = base.metric_path(tag,ds,method)
+            cache = cells.get(key, {})
+            n = len(cache)
+            error = errors.get(key)
+            ok = False
+            if n == base.EXPECTED[ds] and not error and path.is_file():
+                try:
+                    summary = json.loads(path.read_text())
+                    ok = ((summary["model"], summary["dataset"], summary["method"]) == (tag, ds, method)
+                          and summary["questions"] == n
+                          and summary["accuracy"] == sum(r["correct"] for r in cache.values()) / n)
+                    if not ok:
+                        error = "inconsistent metric"
+                except (KeyError, OSError, ValueError, TypeError) as exc:
+                    error = repr(exc)
+            complete += int(ok)
+            flag = "OK" if ok else "ERROR" if error else "pending"
+            line.append(f"{method}={n}/{base.EXPECTED[ds]}({flag})")
+            report[f"{ds}/{method}"] = dict(saved=n, expected=base.EXPECTED[ds], complete=ok, error=error)
+        print(ds, " ".join(line), flush=True)
+    print(f"[MATRIX TOTAL] {tag} {complete}/{len(report)}", flush=True)
+    if publish:
+        save(MATRIX/tag/"status.json", dict(tag=tag, complete=complete, total=len(report), cells=report))
+    return complete == len(report)
+
+
+def esc_replay(tag, ds, n, results, rows):
+    """Archived ESC rule on the existing SC8 paths, with logical prefix costs only."""
+    decisions = []
+    for r, row in zip(results, rows):
+        paths = r["candidates"]
+        answers = [p["normalized_answer"] for p in paths]
+        methods = {}
+        for w in (None, 2, 3, 4):
+            k, answer = len(paths), r["normalized_prediction"]
+            if w is not None:
+                for i in range(w, len(paths)+1):
+                    if answers[i-1] and len(set(answers[i-w:i])) == 1:
+                        k, answer = i, answers[i-1]
+                        break
+            correct = (r["correct"] if answer == r["normalized_prediction"]
+                       else base.is_correct(answer, row["gold_answer"], ds))
+            methods["sc8" if w is None else f"esc_w{w}"] = dict(
+                answer=answer, correct=correct, paths=k,
+                generated=sum(p["tokens"] for p in paths[:k]), prompt=r.get("prompt_tokens"),
+                requests=1, cut=sum(p["finish_reason"]=="length" for p in paths[:k]))
+        decisions.append(dict(qid=row["sample_id"],methods=methods))
+    report = dict(model=tag,dataset=ds,n=n,expected_full=base.EXPECTED[ds],
+                  scope="full" if n==base.EXPECTED[ds] else "pilot",
+                  protocol="offline_SC8_prefix_replay",reference="sc8",
+                  qids_hash=digest(dumps([d["qid"] for d in decisions])),
+                  cost_scope="logical tokens from stored candidates; no observed ESC latency",
+                  methods=paired_metrics(decisions,"sc8"))
+    save(MATRIX/tag/ds/f"offline_esc_{n}.json",report)
+
+
+def matrix_stage(tag, ds, method, rows, cells, errors):
+    """Write comparable, named prefixes outside the official full-split directory."""
+    n = len(rows)
+    qids = [r["sample_id"] for r in rows]
+    cache = cells[ds,method]
+    results = [cache[q] for q in qids]
+    full = n == base.EXPECTED[ds]
+    summary = base.cell_metrics(results, rows, ds, tag, method)
+    summary.update(scope="full" if full else "pilot", split_size=base.EXPECTED[ds],
+                   qids_hash=digest(dumps(qids)), protocol="independent_baselines_v2")
+    ref = cells.get((ds, "cot1"), {})
+    if (ds, "cot1") not in errors and all(q in ref for q in qids):
+        decisions = []
+        for q in qids:
+            by_method = {}
+            for key in ("cot1",method):
+                r = cells[ds,key][q]
+                by_method[key] = dict(answer=r["normalized_prediction"], correct=r["correct"],
+                    paths=len(r["candidates"]), generated=r["total_generated_tokens"],
+                    prompt=(r["prompt_tokens"]+r.get("verifier_prompt_tokens",0)
+                            if "prompt_tokens" in r else None),
+                    requests=r.get("llm_stage_calls", 1 + int(key=="bon8")),
+                    cut=sum(c["finish_reason"]=="length" for c in r["candidates"]))
+            decisions.append(dict(qid=q, methods=by_method))
+        summary["paired_vs_cot1"] = paired_metrics(decisions,"cot1")[method]
+    save(MATRIX/tag/ds/f"{method}_{n}.json", summary)
+    if method == "sc8":
+        esc_replay(tag, ds, n, results, rows)
+    print("[STAGE]",tag,ds,method,n,summary["scope"],"accuracy",round(summary["accuracy"],5),flush=True)
+
+
+def matrix_targets():
+    # Touch all seven datasets and five methods before expanding the expensive cells.
+    for method in METHODS:
+        for ds in DATASETS:
+            yield ds, method, min(base.EXPECTED[ds], 8 if method in ("direct1","cot1") else 1)
+    high = max(base.EXPECTED[d] for d in DATASETS)
+    for size in (8, 50, *range(100,high+100,100)):
+        for method in METHODS:
+            for ds in DATASETS:
+                yield ds, method, min(size,base.EXPECTED[ds])
+
+
+def load_matrix_model(tag):
+    import vllm
+    model_dir = Path("/root/autodl-tmp/models") / MODELS[tag]
+    gpu = .78 if tag=="ds14b" else .60
+    print("[MATRIX LOAD]", tag, model_dir, "vllm",vllm.__version__,flush=True)
+    save(MATRIX/tag/"runtime.json",dict(tag=tag, model_dir=str(model_dir), vllm=vllm.__version__,
+         max_model_len=4096, gpu_memory_utilization=gpu, batch_direct=8,
+         runner_hash=digest(Path(__file__).read_text()), base_hash=digest(Path(base.__file__).read_text()),
+         model_config_hash=digest((model_dir/"config.json").read_text())))
+    return vllm.LLM(model=str(model_dir), tensor_parallel_size=1, max_model_len=4096,
+                    gpu_memory_utilization=gpu, dtype="auto", trust_remote_code=True, enforce_eager=True)
+
+
+def run_matrix(tag):
+    data, cells, errors = matrix_inventory(tag, repair=True)
+    matrix_report(tag,cells,errors,True)
+    for ds, rows in data.items():
+        manifest = MATRIX/tag/ds/"selection.json"
+        ids = [r["sample_id"] for r in rows]
+        body = dict(qids=ids, row_hash=digest(dumps(rows)))
+        if manifest.exists() and json.loads(manifest.read_text()) != body:
+            raise ValueError(f"Dataset changed since the first matrix run: {ds}")
+        save(manifest, body)
+    # Repair missing metrics entirely offline before the first new inference.
+    finished = set()
+    for key, cache in cells.items():
+        ds, method = key
+        if key not in errors and len(cache) == len(data[ds]):
+            try:
+                base.finish_cell(list(cache.values()), data[ds], ds, tag, method)
+                matrix_stage(tag,ds,method,data[ds],cells,errors)
+                finished.add(key)
+            except Exception as exc:
+                errors[key] = repr(exc)
+                print("[CELL FAILED]",ds,method,repr(exc),flush=True)
+    model = None
+    attempted = set()
+    for ds, method, n in matrix_targets():
+        key = ds, method
+        if key in errors or (ds,method,n) in attempted:
+            continue
+        attempted.add((ds,method,n))
+        rows = data[ds][:n]
+        cache = cells[key]
+        needed = sum(r["sample_id"] not in cache for r in rows)
+        if needed and model is None:
+            model = load_matrix_model(tag)
+        try:
+            if needed:
+                print("[NEXT]",tag,ds,method,"target",n,"missing",needed,flush=True)
+                base.run_method(model, rows, ds, tag, method, 8, cache=cache)
+            if len(cache) == len(data[ds]) and key not in finished:
+                base.finish_cell(list(cache.values()),data[ds],ds,tag,method)
+                finished.add(key)
+            if n >= 8 or n == len(data[ds]):
+                if method == "cot1" and (ds,"direct1") not in errors:
+                    matrix_stage(tag,ds,"direct1",rows,cells,errors)
+                if method != "direct1" or (ds,"cot1") in errors:
+                    matrix_stage(tag,ds,method,rows,cells,errors)
+            if needed and n == len(data[ds]):
+                matrix_report(tag,cells,errors,True)
+        except Exception as exc:
+            errors[key] = repr(exc)
+            print("[CELL FAILED]",tag,ds,method,repr(exc),flush=True)
+            save(MATRIX/tag/"failures.json",{"/".join(k):v for k,v in errors.items()})
+    # Verify on disk rather than trusting the in-memory completion count.
+    _, final, disk_errors = matrix_inventory(tag)
+    errors.update(disk_errors)
+    save(MATRIX/tag/"failures.json",{"/".join(k):v for k,v in errors.items()})
+    if not matrix_report(tag,final,errors,True):
+        raise RuntimeError(f"Incomplete matrix. Inspect {MATRIX/tag/'status.json'}")
+    print("[FULL MATRIX COMPLETE]",tag,len(DATASETS)*len(METHODS),flush=True)
+
+
+def queue_matrix(tag):
+    MATRIX.mkdir(parents=True,exist_ok=True)
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (MATRIX/"queue.lock").open("a") as queue, (ROOT/"gpu.lock").open("a") as gpu:
+        try:
+            fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[ALREADY QUEUED] existing matrix left running",flush=True)
+            return
+        print("[QUEUE]",tag,os.getpid(),*DATASETS,*METHODS,flush=True)
+        try:
+            fcntl.flock(gpu, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[WAIT LOCK] waiting for the active pilot to release the GPU",flush=True)
+            _, cells, errors = matrix_inventory(tag)
+            matrix_report(tag, cells, errors)
+            del cells
+            fcntl.flock(gpu, fcntl.LOCK_EX)
+        while True:
+            busy = list(matrix_busy())
+            if not busy:
+                break
+            print("[WAIT GPU]",busy,flush=True)
+            time.sleep(20)
+        run_matrix(tag)
+
+
 def run(args):
     tag = args.tag
+    if getattr(args,"independent_matrix",False) or getattr(args,"matrix_status",False):
+        if args.replace_pid is not None or args.replace_engine_pid is not None or args.ds14b_pilot or args.limit is not None:
+            raise ValueError("The full matrix has no pilot limits or signal options")
+        if args.matrix_status:
+            _, cells, errors = matrix_inventory(tag)
+            matrix_report(tag,cells,errors)
+            return
+        return queue_matrix(tag)
     tagdir = ROOT / tag
     tagdir.mkdir(parents=True, exist_ok=True)
     with (ROOT / "gpu.lock").open("a") as lock:
@@ -715,6 +968,8 @@ if __name__ == "__main__":
     parser.add_argument("--replace-engine-pid", type=int,
                         help="also retire this verified EngineCore (TERM then KILL after 12s)")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--independent-matrix",action="store_true",help="queue all seven datasets and five independent baselines")
+    action.add_argument("--matrix-status",action="store_true",help="inspect independent predictions and metrics without GPU or writes")
     action.add_argument("--replay", action="store_true", help="read existing checkpoints without GPU")
     action.add_argument("--inventory", action="store_true", help="summarize old outputs only")
     run(parser.parse_args())

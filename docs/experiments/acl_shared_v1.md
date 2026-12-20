@@ -1,4 +1,21 @@
-# ACL shared-pool pilot
+# Independent baselines and supplementary ACL experiments
+
+## Full independent matrix
+
+On each dedicated AutoDL instance use the pinned `scripts/wait_model_then_run_acl_baselines.sh --resume-matrix REV [TAG]` from the project root. The launcher identifies one model from local output directories when TAG is omitted. It extracts the two Python modules from that revision, runs in the original project directory and appends to `outputs/logs/acl_matrix_v2/TAG.log`. The command returns after a short log preview. Use `--matrix-status REV [TAG]` for an on-disk check. Neither operation merges Git revisions. The queue takes a single-writer lock, waits for the shared run and engine to finish, then loads the model once. It never signals a process.
+
+Each model has 35 independent cells. Each of Direct1, CoT1, SC8, BoN8 and width-4 beam search runs on GSM8K (1,319), SVAMP (300), ASDiv numeric (2,249), MATH500 (500), MathQA (500), BBH logical deduction five objects (100) and BBH formal fallacies (100). The matrix uses the original v2 prompts and generation settings with context 4,096, direct batch 8, and memory utilization 0.60 or 0.78 for DS14B. SC8 and BoN8 sample independently at seeds 42 and 142. The verifier scores all eight BoN candidates. Beam search uses the dedicated API when available and otherwise the original beam parameters. The recorded beam tokens describe the returned best path and exclude internal search expansions. P50 and P95 use batch-amortized times.
+
+The queue validates the independent v2 JSONL records by method, dataset, model, ID, question, gold and candidate counts before reuse. A torn, non-JSON final line without a newline triggers a full backup next to the source and recovery of the valid prefix. Duplicate IDs or interior corruption flag the affected cell. Completed files and existing metrics are retained. Missing full summaries can be rebuilt without inference. Do not copy shared-pool or paired-budget outputs into these paths.
+
+The first pass targets eight Direct1 and CoT1 questions and one for each expensive method across all seven datasets. The schedule then expands to 8, 50, 100, successive hundreds and the exact split sizes. Stages follow the same stable question ranking as the pilot, with separate generation. All stored IDs count toward the final split even when outside the current prefix. The command continues automatically through the full matrix.
+
+- `outputs/predictions/independent_baselines_v2/TAG/` holds the independent predictions. Only verified full cells get summaries in `outputs/metrics/independent_baselines_v2/TAG/`.
+- `outputs/acl_matrix_v2/TAG/DATASET/` contains selections and separate reports for matched prefixes and full splits. Paired metrics use CoT1 as reference, with changes, fixes, harms, parse and truncation diagnostics, paired bootstrap intervals and exact McNemar tests. Stages are nested. They are not independent replications.
+- The additional offline ESC reports replay the archived consecutive-agreement rule on ordered SC8 candidates at windows 2, 3 and 4. A window must contain a nonempty unanimous answer. Otherwise the completed SC8 decision stands. Costs count stored prefix tokens without estimating latency. These reports do not add independent cells.
+- `status.json` is a snapshot, while `--matrix-status` checks the live files. A failed cell is reported and other cells proceed. Only a final successful disk audit prints `[FULL MATRIX COMPLETE]`. A pilot's `[PLAN COMPLETE]` covers that pilot only.
+
+## ACL shared-pool pilot
 
 Run from the repository root on one dedicated Linux instance per model tag.
 Use /usr/bin/python -u -m scripts.run_acl_shared --tag qwen7b, qwen3b, ds7b, or ds14b (one tag per command).

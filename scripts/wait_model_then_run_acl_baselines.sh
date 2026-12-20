@@ -11,7 +11,66 @@ PYTHON="/usr/bin/python"
 DATASETS=(gsm8k svamp asdiv math500 mathqa bbh_logical5 bbh_formal)
 METHODS=(direct1 cot1 sc8 bon8 beam4)
 
-if [ -z "$MODEL_TAG" ] || [ -z "$MODEL_DIR" ] || [ -z "$GPU_UTIL" ]; then
+# Both commands are also supported from a pinned git-show pipe, with a dirty tree.
+# Usage: --resume-matrix REV [TAG] or --matrix-status REV [TAG].
+acl_matrix_action() {
+    local mode="$1" revision="$2" tag="$3" code py file log pos job t
+    local -a tags=()
+    cd "$ROOT" || return
+    revision=$(git rev-parse --verify "$revision^{commit}") || return
+    if [ -z "$tag" ]; then
+        for t in qwen7b qwen3b ds7b ds14b; do
+            if [ -s "outputs/acl_shared_v1/$t/old_inventory.json" ]; then
+                tags+=("$t")
+            fi
+        done
+        if [ "${#tags[@]}" -eq 0 ]; then
+            for t in qwen7b qwen3b ds7b ds14b; do
+                if [ -s "outputs/predictions/independent_baselines_v2/$t/gsm8k_direct1.jsonl" ]; then
+                    tags+=("$t")
+                fi
+            done
+        fi
+        if [ "${#tags[@]}" -ne 1 ]; then
+            echo "[STOP] Missing or ambiguous model tag. Supply the machine's tag after REV."
+            return 1
+        fi
+        tag="${tags[0]}"
+    fi
+    case "$tag" in
+        qwen7b|qwen3b|ds7b|ds14b) ;;
+        *) echo "[STOP] Invalid model tag: $tag"; return 1 ;;
+    esac
+    mkdir -p outputs/logs/acl_matrix_v2 || return
+    code=$(mktemp -d "$PWD/outputs/acl_matrix_code.XXXXXX") || return
+    mkdir "$code/scripts" && touch "$code/scripts/__init__.py" || return
+    for file in run_acl_shared.py run_independent_baselines_v2.py; do
+        git show "$revision:scripts/$file" > "$code/scripts/$file" || return
+    done
+    py="$code/scripts/run_acl_shared.py"
+    export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
+    echo "[PINNED] tag=$tag revision=$revision"
+    if [ "$mode" = "--matrix-status" ]; then
+        "$PYTHON" -u "$py" --tag "$tag" --matrix-status
+        return
+    fi
+    log="outputs/logs/acl_matrix_v2/$tag.log"
+    echo "===== $(date) $tag $revision $code =====" >> "$log" || return
+    pos=$(wc -l < "$log")
+    nohup "$PYTHON" -u "$py" --tag "$tag" --independent-matrix </dev/null >>"$log" 2>&1 &
+    job=$!
+    echo "[SUBMITTED] PID=$job LOG=$log"
+    sleep 3
+    tail -n "+$pos" "$log" | tail -n 24
+    if ! kill -0 "$job" 2>/dev/null; then
+        wait "$job"
+        echo "[PROCESS RETURNED] status=$?"
+    fi
+}
+
+if [ "$MODEL_TAG" = "--resume-matrix" ] || [ "$MODEL_TAG" = "--matrix-status" ]; then
+    acl_matrix_action "$MODEL_TAG" "$MODEL_DIR" "$GPU_UTIL"
+elif [ -z "$MODEL_TAG" ] || [ -z "$MODEL_DIR" ] || [ -z "$GPU_UTIL" ]; then
     echo "Usage: bash scripts/wait_model_then_run_acl_baselines.sh MODEL_TAG MODEL_DIR GPU_UTIL"
 else
     cd "$ROOT"

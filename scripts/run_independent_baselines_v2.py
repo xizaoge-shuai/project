@@ -12,6 +12,8 @@ import math
 import os
 import re
 import sys
+import shutil
+from types import SimpleNamespace
 import time
 from collections import Counter
 from pathlib import Path
@@ -311,16 +313,113 @@ def output_path(model_tag, dataset, method):
 def metric_path(model_tag, dataset, method):
     return Path("outputs/metrics/independent_baselines_v2") / model_tag / f"{dataset}_{method}.json"
 
-def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
+def beam_outputs(llm, prompts, params, cap):
+    """vLLM's dedicated beam API returns prompt-prefixed sequences in rank order."""
+    tok = llm.get_tokenizer()
+    encoded = [list(tok.encode(p)) for p in prompts]
+    replies = llm.beam_search([{"prompt_token_ids": ids.copy()} for ids in encoded], params)
+    if len(replies) != len(encoded):
+        raise RuntimeError("Beam batch size mismatch")
+    requests = []
+    for ids, reply in zip(encoded, replies):
+        if not reply.sequences:
+            raise RuntimeError("Empty beam output")
+        seq = reply.sequences[0]
+        if list(seq.tokens[:len(ids)]) != ids:
+            raise RuntimeError("Unexpected beam prompt prefix")
+        generated = list(seq.tokens[len(ids):])
+        eos = getattr(tok, "eos_token_id", None)
+        finished = getattr(seq, "finish_reason", None)
+        if not finished:
+            finished = "length" if len(generated) >= cap and generated[-1] != eos else "stop"
+        best = SimpleNamespace(text=tok.decode(generated, skip_special_tokens=True),
+                               token_ids=generated, finish_reason=finished,
+                               cumulative_logprob=getattr(seq, "cum_logprob", None))
+        requests.append(SimpleNamespace(prompt_token_ids=ids, outputs=[best]))
+    return requests
+
+
+def validate_row(r, source, tag, ds, method):
+    qid = r["sample_id"]
+    if (r["model"], r["dataset"], r["method"]) != (tag, ds, method) or qid not in source:
+        raise ValueError(f"Unexpected identity at {qid}")
+    if any(r[k] != source[qid][k] for k in ("question", "gold_answer")):
+        raise ValueError(f"Question or gold mismatch at {qid}")
+    width = 8 if method in ("sc8", "bon8") else 1
+    cands = r["candidates"]
+    if (not isinstance(r["correct"], bool) or not isinstance(r["normalized_prediction"], str)
+            or len(cands) != width or len(r.get("p_true", [])) != (8 if method == "bon8" else 0)):
+        raise ValueError(f"Incomplete prediction at {qid}")
+    for c in cands:
+        if not isinstance(c["text"], str) or c["tokens"] < 0 or not c.get("finish_reason"):
+            raise ValueError(f"Missing completion at {qid}")
+    if sum(c["tokens"] for c in cands) + r.get("verifier_generated_tokens", 0) != r["total_generated_tokens"]:
+        raise ValueError(f"Token mismatch at {qid}")
+    if r["elapsed_seconds"] < 0 or not math.isfinite(r["elapsed_seconds"]):
+        raise ValueError(f"Invalid timing at {qid}")
+
+
+def compact_row(row):
+    # All raw text stays in the original JSONL. Retain only scoring data in memory.
+    reduced = {k:v for k,v in row.items() if k not in ("question", "prediction", "gold_answer", "candidates")}
+    reduced["candidates"] = [{k:c.get(k) for k in ("tokens","finish_reason","normalized_answer")}
+                             for c in row["candidates"]]
+    return reduced
+
+
+def scan_predictions(rows, tag, ds, method, repair=False):
+    source = {r["sample_id"]: r for r in rows}
+    if len(source) != len(rows):
+        raise ValueError(f"Duplicate source IDs: {ds}")
+    path = output_path(tag, ds, method)
+    saved = {}
+    if not path.exists():
+        return saved
+    with path.open("rb") as stream:
+        while True:
+            pos = stream.tell()
+            line = stream.readline()
+            if not line:
+                break
+            try:
+                r = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if not repair or line.endswith(b"\n") or stream.read(1):
+                    raise
+                # Only an interrupted, non-JSON trailing fragment is recoverable.
+                # Keep the entire original, including the fragment, before replacing.
+                backup = path.with_name(path.name + f".interrupted-{time.time_ns()}.bak")
+                shutil.copy2(path, backup)
+                tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+                shutil.copyfile(backup, tmp)
+                with tmp.open("r+b") as dest:
+                    dest.truncate(pos)
+                tmp.replace(path)
+                print("[RECOVERED TAIL] saved original", backup, flush=True)
+                break
+            validate_row(r, source, tag, ds, method)
+            qid = r["sample_id"]
+            if qid in saved:
+                raise ValueError(f"Duplicate prediction at {qid}")
+            saved[qid] = compact_row(r)
+            if repair and not line.endswith(b"\n"):
+                with path.open("ab") as f:
+                    f.write(b"\n")
+    return saved
+
+
+def run_method(llm, rows, dataset, model_tag, method, batch_direct=16, *, cache=None):
     from vllm import SamplingParams
 
     out_fp = output_path(model_tag, dataset, method)
     out_fp.parent.mkdir(parents=True, exist_ok=True)
-    done = set()
-    if out_fp.exists():
-        for r in read_jsonl(out_fp):
-            done.add(str(r.get("sample_id")))
-    pending = [r for r in rows if r["sample_id"] not in done]
+    matrix = cache is not None
+    if not matrix:
+        cache = scan_predictions(rows, model_tag, dataset, method)
+    source = {r["sample_id"]:r for r in rows}
+    pending = [r for r in rows if r["sample_id"] not in cache]
+    prior = len(rows) - len(pending)
+    native_beam = method == "beam4" and callable(getattr(llm, "beam_search", None))
     if not pending:
         print(f"[SKIP COMPLETE] {model_tag}/{dataset}/{method}")
     else:
@@ -333,7 +432,12 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
             params = SamplingParams(n=8, temperature=0.7, top_p=0.95, max_tokens=2048, seed=142)
             chunk_size = 1
         elif method == "beam4":
-            params = SamplingParams(n=1, best_of=4, use_beam_search=True, temperature=0.0, top_p=1.0, max_tokens=max_tokens)
+            if native_beam:
+                from vllm.sampling_params import BeamSearchParams
+                params = BeamSearchParams(beam_width=4, max_tokens=max_tokens, temperature=0.0)
+            else:
+                params = SamplingParams(n=1, best_of=4, use_beam_search=True, temperature=0.0,
+                                        top_p=1.0, max_tokens=max_tokens)
             chunk_size = 1
         else:
             params = SamplingParams(n=1, temperature=0.2, top_p=0.9, max_tokens=max_tokens, seed=42)
@@ -342,7 +446,10 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
             batch = pending[start:start + chunk_size]
             prompts = [build_prompt(r, dataset, "direct1" if method == "direct1" else "cot") for r in batch]
             generation_started = time.perf_counter()
-            generated = llm.generate(prompts, params)
+            generated = (beam_outputs(llm, prompts, params, max_tokens) if native_beam
+                         else llm.generate(prompts, params, use_tqdm=False))
+            if len(generated) != len(batch):
+                raise RuntimeError("Missing generation request")
             generation_elapsed = time.perf_counter() - generation_started
             records = []
             for row, request_output in zip(batch, generated):
@@ -367,12 +474,14 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     vprompts = [verify_prompt(row["question"], c["text"], c["answer"]) for c in candidates]
                     vparams = SamplingParams(temperature=0.0, max_tokens=1, logprobs=20)
                     verifier_started = time.perf_counter()
-                    verdicts = llm.generate(vprompts, vparams)
+                    verdicts = llm.generate(vprompts, vparams, use_tqdm=False)
+                    if len(verdicts) != 8:
+                        raise RuntimeError("Incomplete BoN8 verification")
                     verifier_elapsed = time.perf_counter() - verifier_started
                     for verdict in verdicts:
-                        p, source, _ = ptrue_from_output(verdict)
+                        p, score_source, _ = ptrue_from_output(verdict)
                         ptrue_values.append(p)
-                        ptrue_sources.append(source)
+                        ptrue_sources.append(score_source)
                         verifier_prompt_tokens += len(getattr(verdict, "prompt_token_ids", []) or [])
                         if getattr(verdict, "outputs", None):
                             verifier_generated_tokens += len(getattr(verdict.outputs[0], "token_ids", []) or [])
@@ -417,14 +526,23 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
                     "verifier_elapsed_seconds": verifier_elapsed / max(len(batch), 1),
                     "elapsed_seconds": (generation_elapsed + verifier_elapsed) / max(len(batch), 1),
                 }
+                record.update(seed=142 if method=="bon8" else None if method=="beam4" else 42,
+                              max_tokens=max_tokens, batch_questions=len(batch),
+                              temperature=.7 if method in ("sc8","bon8") else 0. if method=="beam4" else .2,
+                              top_p=1. if method=="beam4" else .95 if method in ("sc8","bon8") else .9)
+                if method == "beam4":
+                    record.update(beam_width=4, beam_api="beam_search" if native_beam else "sampling_params")
+                validate_row(record, source, model_tag, dataset, method)
                 records.append(record)
             write_jsonl(out_fp, records, mode="a")
-            print(f"[PROGRESS] {model_tag}/{dataset}/{method}: {min(start + len(batch), len(pending))}/{len(pending)}")
+            for r in records:
+                cache[r["sample_id"]] = compact_row(r)
+            print(f"[PROGRESS] {model_tag}/{dataset}/{method} stage={prior+start+len(batch)}/{len(rows)} saved={len(cache)}/{EXPECTED[dataset]}",flush=True)
+    if not matrix:
+        finish_cell(list(cache.values()), rows, dataset, model_tag, method)
 
-    results = read_jsonl(out_fp) if out_fp.exists() else []
-    if not results:
-        raise RuntimeError(f"{model_tag}/{dataset}/{method}: no prediction rows were produced")
 
+def cell_metrics(results, rows, dataset, model_tag, method):
     expected_ids = {str(r["sample_id"]) for r in rows}
     result_ids = [str(r.get("sample_id", "")) for r in results]
     if len(results) != len(rows) or len(set(result_ids)) != len(rows) or set(result_ids) != expected_ids:
@@ -514,10 +632,33 @@ def run_method(llm, rows, dataset, model_tag, method, batch_direct=16):
         "candidate_count_per_question": 8 if method in {"sc8", "bon8"} else (4 if method == "beam4" else 1),
         "returned_outputs_per_question": sum(int(r.get("candidate_count", 0)) for r in results) / max(total, 1),
     }
+    summary["verifier_score_sources"] = dict(Counter(x for r in results for x in r.get("ptrue_source", [])))
+    summary["total_verifier_seconds"] = sum(r.get("verifier_elapsed_seconds",0.) for r in results)
+    summary["token_scope"] = ("returned best sequence only; internal beam expansions unmeasured"
+                              if method=="beam4" else "returned completions including verification")
+    return summary
+
+
+def finish_cell(results, rows, dataset, model_tag, method):
+    if len(rows) != EXPECTED[dataset]:
+        raise ValueError("Cannot publish a partial split as full metrics")
+    summary = cell_metrics(results, rows, dataset, model_tag, method)
     mfp = metric_path(model_tag, dataset, method)
     mfp.parent.mkdir(parents=True, exist_ok=True)
-    mfp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("[SUMMARY]", json.dumps(summary, ensure_ascii=False))
+    if mfp.exists():
+        prior = json.loads(mfp.read_text())
+        for key in ("model","dataset","method","accuracy"):
+            if prior.get(key) != summary[key]:
+                raise ValueError(f"Existing metric mismatch at {mfp}: {key}")
+        if prior.get("questions", prior.get("total",len(rows))) != len(rows):
+            raise ValueError(f"Existing question count mismatch at {mfp}")
+    else:
+        tmp = mfp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(mfp)
+    print("[SUMMARY]",model_tag,dataset,method,len(rows),summary["accuracy"],flush=True)
+    return summary
+
 
 def main():
     ap = argparse.ArgumentParser()
