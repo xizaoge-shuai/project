@@ -57,3 +57,34 @@ The scorer accepts an explicit final answer, #### or a boxed expression and uses
 - The 200 replays randomly choose three of four groups without replacement per question per draw. The interval is conditional on these saved draws, not the variance of independent model runs.
 
 For each method, the reference for fixed/broken, paired bootstrap (10,000 question resamples of the three-valued accuracy difference, seed 42) and two-sided exact McNemar is initial3, or the short cap on DS7B. An additional comparison pairs guard directly with merge. Individual p-values are unadjusted. Initially unparsed fixes are a format proxy, not proof of truncation. Replay costs are logical prefix costs (one prompt per requested group, output tokens for the chosen paths). Physical pool totals and amortized batch seconds include all generations. Neither estimates single-query latency. These pilots do not establish cross-fitted results, PCE transfer, RASC performance or full factorial ablations.
+
+## Split independent matrix on SothisAI and AutoDL
+
+Use the existing project branch. Fetch the commit and set REV to its full hash.
+Run the following in the AutoDL project root. Substitute the actual tag for each machine.
+
+```bash
+git show "$REV:scripts/wait_model_then_run_acl_baselines.sh" | bash -s -- --export-sothis "$REV" qwen7b
+```
+
+Export reads the original test inputs and validated independent v2 predictions for SVAMP (300), MATH500 (500) and MathQA (500). It saves a fresh archive under /root/autodl-tmp and leaves running jobs alone. Extract it into a private persistent workspace. Keep one root per source model. Preserve transfer.json, including the source revision, split hashes and prior prediction counts. The zip omits weights, shared pilots and other splits.
+
+On SothisAI select non-distributed training, one accelerator and an image with compatible PyTorch, vLLM, Transformers and NumPy. Choose acl_sothis as the working directory and scripts/run_acl_shared.py inside that directory as the Python program. The scheduler takes only the arguments following the script name. Use the modes in order.
+
+```text
+--tag qwen7b --scope sothis --probe-runtime
+--tag qwen7b --scope sothis --smoke
+--tag qwen7b --scope sothis --independent-matrix
+--tag qwen7b --scope sothis --matrix-status
+```
+
+1. The probe checks workspace, data, device and imports without loading weights. After [RUNTIME PASS], stage the original complete model under models/Qwen2.5-7B-Instruct or append --model-path with the same mounted absolute directory to smoke and production. The SothisAI default memory fraction is 0.85, configurable using --gpu-memory-utilization.
+2. The smoke test checks file metadata, loads the model and tests short synthetic draws, verifier logprobs and beam search. Require [SMOKE PASS] before reassigning work. Neither test generates benchmark predictions.
+3. Check the source queue again. If the old seven-dataset task still waits for the pilot, the following optional command explicitly terminates **only that verified blocked waiter** and schedules ASDiv, both BBH splits and GSM8K for the existing pilot to release the GPU. Set WAITING_PID to the PID on the latest matching [QUEUE] line and verify the command with ps. If no queue exists, omit the PID. If the queue has started inference or its lock state is unavailable, leave it running and reconcile ownership first. Refresh any changed checkpoints before production.
+
+```bash
+git show "$REV:scripts/wait_model_then_run_acl_baselines.sh" | bash -s -- --resume-rest "$REV" qwen7b "$WAITING_PID"
+```
+
+4. Confirm the new four-dataset [QUEUE] before starting the SothisAI independent job. One task processes all 15 cells. Alternatively submit three single-card jobs, appending --datasets svamp, --datasets math500 or --datasets mathqa to each invocation respectively. Use disjoint selections. The same persistence root and file locks must work on all nodes. Reuse the same job parameters after an interruption. The full-scope status command reads all three sets without loading the model. Check [MATRIX TOTAL] 15/15 on SothisAI and 20/20 on AutoDL, or 5/5 per single-dataset job.
+5. Save the full outputs trees and scheduler logs separately for each platform. Predictions and full metrics retain their original locations. Stage reports are under outputs/acl_matrix_v2/sothis/DATASET_SELECTION/TAG and outputs/acl_matrix_v2/autodl-rest/TAG. Distinguish device-specific time measurements and any imported records in transfer.json. Keep the same weights, tokenizer, split IDs, sampling seeds, scorer and independent generation budgets. Do not add pilot scores to independent cells.

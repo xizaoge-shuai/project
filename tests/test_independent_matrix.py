@@ -162,3 +162,85 @@ class Matrix(unittest.TestCase):
         self.assertFalse(b.metric_path("ds7b","mathqa","sc8").exists())
         with self.assertRaises(ValueError):
             b.finish_cell([], self.data[:3],"mathqa","ds7b","sc8")
+
+    def test_split_and_resume(self):
+        args = NS(tag="qwen7b", scope="sothis", datasets=None, model_path=None,
+                  gpu_memory_utilization=None)
+        original = m.DATASETS
+        self.assertEqual(set(m.SOTHIS) | set(m.LOCAL_REST),set(original))
+        self.assertFalse(set(m.SOTHIS) & set(m.LOCAL_REST))
+        with m.matrix_scope(args):
+            self.assertEqual(m.DATASETS,("svamp","math500","mathqa"))
+            self.assertEqual(m.MATRIX_MODEL_DIR.name, m.MODELS["qwen7b"])
+            with m.sothis_locks(args.tag):
+                with self.assertRaises(RuntimeError), m.sothis_locks(args.tag):
+                    pass
+                m.run_matrix(args.tag)
+            self.assertEqual(json.loads((m.MATRIX/args.tag/"status.json").read_text())["complete"],15)
+            self.assertFalse(b.output_path(args.tag,"gsm8k","direct1").exists())
+            self.assertEqual(len(self.engine.calls),3*10*12)
+        args.scope = "autodl-rest"
+        with m.matrix_scope(args):
+            self.assertEqual(m.DATASETS,m.LOCAL_REST)
+            m.run_matrix(args.tag)
+            self.assertEqual(json.loads((m.MATRIX/args.tag/"status.json").read_text())["complete"],20)
+        self.assertEqual(m.DATASETS,original)
+        self.assertEqual(len(self.engine.calls),7*10*12)
+        self.assertTrue(m.matrix_report(args.tag,*m.matrix_inventory(args.tag)[1:]))
+        args.scope = "sothis"
+        args.datasets = ["math500"]
+        with m.matrix_scope(args), patch.object(m,"load_matrix_model",side_effect=AssertionError):
+            m.run_matrix(args.tag)
+            self.assertEqual(json.loads((m.MATRIX/args.tag/"status.json").read_text())["complete"],5)
+        args.datasets = ["gsm8k"]
+        with self.assertRaises(ValueError), m.matrix_scope(args):
+            pass
+        self.assertEqual(m.DATASETS,original)
+
+    def test_zip_excludes_unrelated_outputs_and_weights(self):
+        import zipfile
+        tag = "qwen7b"
+        for ds in m.DATASETS:
+            b.write_jsonl(b.DATA_PATHS[ds][0],self.data)
+        b.run_method(self.engine,self.data[:2],"mathqa",tag,"cot1",cache={})
+        b.run_method(self.engine,self.data[:2],"gsm8k",tag,"direct1",cache={})
+        Path("models").mkdir()
+        Path("models/placeholder.safetensors").write_text("private")
+        archive=Path("transfer.zip")
+        m.export_sothis(tag,archive)
+        with zipfile.ZipFile(archive) as z:
+            manifest=json.loads(z.read("acl_sothis/transfer.json"))
+            self.assertEqual(manifest["prior_predictions"],{"mathqa/cot1":2})
+            self.assertEqual(set(manifest["datasets"]),set(m.SOTHIS))
+            self.assertFalse(any("gsm8k" in f or "safetensors" in f for f in z.namelist()))
+            self.assertIn("acl_sothis/scripts/run_acl_shared.py",z.namelist())
+        with self.assertRaises(FileExistsError):
+            m.export_sothis(tag,archive)
+
+    def test_no_signal_if_target_is_active(self):
+        example = ["/usr/bin/python","-u",str(Path.cwd()/"outputs/acl_matrix_code.TTT/scripts/run_acl_shared.py"),
+                   "--tag","qwen7b","--independent-matrix"]
+        queue = Path("outputs/acl_matrix_v2/queue.lock")
+        queue.parent.mkdir(parents=True)
+        queue.touch()
+        with patch.object(m,"pin_target",return_value=(10,None,(12,Path.cwd(),example),1)), \
+                patch.object(m,"send_target") as signal:
+            with self.assertRaises(RuntimeError):
+                m.checked_waiter("qwen7b",10)
+            signal.assert_not_called()
+
+
+    def test_runtime_probe_before_weights(self):
+        args = NS(tag="qwen7b",scope="sothis",datasets=None,model_path=None,gpu_memory_utilization=None)
+        cuda = NS(is_available=lambda:True,get_device_name=lambda i:"mock")
+        torch = NS(cuda=cuda,version=NS(),__version__="stub")
+        with m.matrix_scope(args), patch.dict(sys.modules,{"torch":torch,"numpy":NS(),"transformers":NS(),
+                                                       "vllm":NS(LLM=NS,SamplingParams=NS)}):
+            m.MATRIX.mkdir(parents=True)
+            m.check_sothis(args.tag,runtime_only=True)
+            self.assertFalse(Path("outputs/predictions").exists())
+            with self.assertRaisesRegex(RuntimeError,"workspace/model"):
+                m.check_sothis(args.tag)
+            cuda.is_available=lambda:False
+            with self.assertRaisesRegex(RuntimeError,"torch/device"):
+                m.check_sothis(args.tag,runtime_only=True)

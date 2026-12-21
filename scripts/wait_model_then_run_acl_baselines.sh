@@ -15,7 +15,7 @@ METHODS=(direct1 cot1 sc8 bon8 beam4)
 # Usage: --resume-matrix REV [TAG] or --matrix-status REV [TAG].
 acl_matrix_action() {
     local mode="$1" revision="$2" tag="$3" code py file log pos job t
-    local -a tags=()
+    local -a tags=() scope_args=()
     cd "$ROOT" || return
     revision=$(git rev-parse --verify "$revision^{commit}") || return
     if [ -z "$tag" ]; then
@@ -50,6 +50,17 @@ acl_matrix_action() {
     py="$code/scripts/run_acl_shared.py"
     export PYTHONPATH="$code${PYTHONPATH:+:$PYTHONPATH}"
     echo "[PINNED] tag=$tag revision=$revision"
+    if [ "$mode" = "--export-sothis" ]; then
+        local target="/root/autodl-tmp/acl_sothis_${tag}_$(date +%Y%m%d_%H%M%S).zip"
+        ACL_CODE_REVISION="$revision" "$PYTHON" -u "$py" --tag "$tag" --export-sothis "$target"
+        return
+    fi
+    if [ "$mode" = "--resume-rest" ]; then
+        scope_args=(--scope autodl-rest)
+        if [ -n "$4" ]; then
+            scope_args+=(--replace-waiter "$4")
+        fi
+    fi
     if [ "$mode" = "--matrix-status" ]; then
         "$PYTHON" -u "$py" --tag "$tag" --matrix-status
         return
@@ -57,7 +68,7 @@ acl_matrix_action() {
     log="outputs/logs/acl_matrix_v2/$tag.log"
     echo "===== $(date) $tag $revision $code =====" >> "$log" || return
     pos=$(wc -l < "$log")
-    nohup "$PYTHON" -u "$py" --tag "$tag" --independent-matrix </dev/null >>"$log" 2>&1 &
+    nohup "$PYTHON" -u "$py" --tag "$tag" --independent-matrix "${scope_args[@]}" </dev/null >>"$log" 2>&1 &
     job=$!
     echo "[SUBMITTED] PID=$job LOG=$log"
     sleep 3
@@ -68,8 +79,9 @@ acl_matrix_action() {
     fi
 }
 
-if [ "$MODEL_TAG" = "--resume-matrix" ] || [ "$MODEL_TAG" = "--matrix-status" ]; then
-    acl_matrix_action "$MODEL_TAG" "$MODEL_DIR" "$GPU_UTIL"
+if [[ "$MODEL_TAG" == "--resume-matrix" || "$MODEL_TAG" == "--matrix-status" ||
+      "$MODEL_TAG" == "--export-sothis" || "$MODEL_TAG" == "--resume-rest" ]]; then
+    acl_matrix_action "$MODEL_TAG" "$MODEL_DIR" "$GPU_UTIL" "$4"
 elif [ -z "$MODEL_TAG" ] || [ -z "$MODEL_DIR" ] || [ -z "$GPU_UTIL" ]; then
     echo "Usage: bash scripts/wait_model_then_run_acl_baselines.sh MODEL_TAG MODEL_DIR GPU_UTIL"
 else

@@ -7,7 +7,7 @@ DS7B and opt-in DS14B run paired MATH500 length comparisons. Old outputs are rea
 """
 import argparse
 import collections
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -21,6 +21,11 @@ import select as io_select
 import signal
 import statistics
 import time
+import sys
+
+# A scheduler can pass the absolute script name rather than use python -m.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import run_independent_baselines_v2 as base
 
@@ -600,6 +605,232 @@ METHODS = ("direct1", "cot1", "sc8", "bon8", "beam4")
 DATASETS = ("svamp", "math500", "mathqa", "asdiv", "bbh_logical5", "bbh_formal", "gsm8k")
 
 
+SOTHIS = ("svamp", "math500", "mathqa")
+LOCAL_REST = tuple(ds for ds in DATASETS if ds not in SOTHIS)
+MATRIX_MODEL_DIR = None
+MATRIX_GPU = None
+MATRIX_SITE = "all"
+
+
+@contextmanager
+def matrix_scope(args):
+    """One CLI invocation, scoped to one platform and one immutable set of splits."""
+    global DATASETS, MATRIX, MATRIX_SITE, MATRIX_MODEL_DIR, MATRIX_GPU
+    original = DATASETS, MATRIX, MATRIX_SITE, MATRIX_MODEL_DIR, MATRIX_GPU
+    try:
+        site = args.scope
+        if site == "sothis":
+            subset = args.datasets or SOTHIS
+            if len(set(subset)) != len(subset) or not set(subset).issubset(SOTHIS):
+                raise ValueError("Invalid SothisAI split")
+            DATASETS = tuple(ds for ds in SOTHIS if ds in subset)
+            MATRIX_MODEL_DIR = (Path(args.model_path) if args.model_path else Path("models")/MODELS[args.tag]).resolve()
+            MATRIX_GPU = args.gpu_memory_utilization if args.gpu_memory_utilization is not None else .85
+            if not 0 < MATRIX_GPU < 1:
+                raise ValueError("Expected 0 < gpu-memory-utilization < 1")
+            MATRIX = MATRIX/"sothis"/("_".join(DATASETS))
+        elif args.datasets or args.model_path or args.gpu_memory_utilization is not None:
+            raise ValueError("Use --scope sothis with platform-specific options")
+        elif site == "autodl-rest":
+            DATASETS = LOCAL_REST
+            MATRIX = MATRIX/"autodl-rest"
+        elif site != "all":
+            raise ValueError("Invalid scope")
+        MATRIX_SITE = site
+        print("[SCOPE]",site,args.tag,",".join(DATASETS),len(DATASETS)*len(METHODS),"cells",flush=True)
+        yield
+    finally:
+        DATASETS, MATRIX, MATRIX_SITE, MATRIX_MODEL_DIR, MATRIX_GPU = original
+
+
+@contextmanager
+def sothis_locks(tag):
+    # Separate scheduled jobs may own disjoint datasets or models on shared storage.
+    folder = Path("outputs/acl_matrix_v2/sothis/locks")
+    folder.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        for ds in sorted(DATASETS):
+            lock = stack.enter_context((folder/f"{tag}_{ds}.lock").open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(f"Another SothisAI job already owns {tag}/{ds}") from exc
+        yield
+
+
+def export_sothis(tag, destination):
+    """Snapshot only the pinned runtime, selected test splits and verified v2 predictions."""
+    import zipfile
+    path = Path(destination)
+    if not path.parent.is_dir():
+        raise FileNotFoundError(path.parent)
+    manifest = dict(tag=tag, revision=os.environ.get("ACL_CODE_REVISION"), datasets={},
+                    prior_predictions={}, files={}, model_folder=MODELS[tag])
+    model_dir = Path("/root/autodl-tmp/models")/MODELS[tag]
+    if (model_dir/"config.json").is_file():
+        manifest["model_config_hash"] = digest((model_dir/"config.json").read_text())
+        manifest["shard_sizes"] = {file.name:file.stat().st_size for file in model_dir.glob("*.safetensors")}
+    def add(z, name, data):
+        z.writestr("acl_sothis/"+name, data)
+        manifest["files"][name] = hashlib.sha256(data).hexdigest()
+    with path.open("xb") as output, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as z:
+        add(z, "scripts/__init__.py", b"")
+        for f in (Path(__file__),Path(base.__file__)):
+            add(z, "scripts/"+f.name, f.read_bytes())
+        for ds in SOTHIS:
+            rows = select(base.load_dataset_rows(ds), ds, 0)
+            source = next(Path(x) for x in base.DATA_PATHS[ds] if Path(x).is_file())
+            add(z, base.DATA_PATHS[ds][0], source.read_bytes())
+            manifest["datasets"][ds] = dict(n=len(rows), row_hash=digest(dumps(rows)))
+            for method in METHODS:
+                src = base.output_path(tag,ds,method)
+                if not src.exists() or src.stat().st_size == 0:
+                    continue
+                before = src.stat()
+                records = base.scan_predictions(rows,tag,ds,method)
+                payload = src.read_bytes()
+                after = src.stat()
+                if (before.st_ino,before.st_size,before.st_mtime_ns) != (after.st_ino,after.st_size,after.st_mtime_ns):
+                    raise RuntimeError(f"File changing during export: {src}. Retry on a stable checkpoint.")
+                add(z, str(src), payload)
+                manifest["prior_predictions"][f"{ds}/{method}"] = len(records)
+        z.writestr("acl_sothis/transfer.json",dumps(manifest)+"\n")
+    with zipfile.ZipFile(path) as z:
+        if z.testzip() is not None:
+            raise RuntimeError("Archive verification failed")
+    print("[TRANSFER READY]",path,tag,manifest["datasets"],"saved",manifest["prior_predictions"],flush=True)
+    print("[WEIGHTS NOT INCLUDED]",Path("/root/autodl-tmp/models") / MODELS[tag],flush=True)
+
+
+def checked_waiter(tag, pid):
+    """Limit handover to the unmodified seven-dataset waiter blocked on the pilot's flock."""
+    def held(path, waiting):
+        st = path.stat()
+        for row in Path("/proc/locks").read_text().splitlines():
+            f = row.split()[1:]
+            if not f or (f[0] == "->") != waiting:
+                continue
+            if waiting:
+                f = f[1:]
+            if len(f) < 5 or f[:4] != ["FLOCK","ADVISORY","WRITE",str(pid)]:
+                continue
+            major,minor,inode = f[4].split(":")
+            if (os.makedev(int(major,16),int(minor,16)), int(inode)) == (st.st_dev,st.st_ino):
+                return True
+        return False
+    with ExitStack() as stack:
+        target = pin_target(stack,pid)
+        if target is None:
+            raise RuntimeError("Old waiter is gone. Check matrix status before cutover.")
+        argv = target[2][2]
+        if (len(argv)!=6 or argv[:2]!=["/usr/bin/python","-u"]
+                or argv[3:]!=["--tag",tag,"--independent-matrix"]
+                or not Path(argv[2]).resolve().match("acl_matrix_code.*/scripts/run_acl_shared.py")
+                or Path(argv[2]).resolve().parents[2] != Path.cwd()/"outputs"
+                or not held(Path("outputs/acl_matrix_v2/queue.lock"),False)
+                or not held(ROOT/"gpu.lock",True)):
+            raise RuntimeError("Not a verified blocked full-matrix waiter. No signal sent.")
+        print("[REQUEUE] retiring blocked waiter only",pid,tag,flush=True)
+        send_target(target,signal.SIGTERM)
+        if not wait_gone(target,5):
+            raise RuntimeError("Waiter did not exit, leaving other jobs alone")
+
+
+def check_sothis(tag, *, runtime_only=False):
+    import importlib.metadata as md
+    import tempfile
+    print("[WORKSPACE]",Path.cwd(),"python",sys.executable,sys.version.split()[0],flush=True)
+    for lib in ("numpy","torch","transformers","vllm","math-verify"):
+        try:
+            version = md.version(lib)
+        except md.PackageNotFoundError:
+            version = "not found in package metadata"
+        print("[PACKAGE]",lib,version,flush=True)
+    issues = []
+    transfer = Path("transfer.json")
+    previous = json.loads(transfer.read_text()) if transfer.exists() else {}
+    if previous and previous.get("tag") != tag:
+        print("[DATA ONLY] export belongs to",previous.get("tag"),"checking a different model",tag,flush=True)
+    for ds in DATASETS:
+        try:
+            rows = select(base.load_dataset_rows(ds),ds,0)
+            if previous and previous["datasets"][ds]["row_hash"] != digest(dumps(rows)):
+                raise ValueError("Data changed after export")
+            print("[DATA HASH]",ds,digest(dumps(rows)),flush=True)
+        except Exception as exc:
+            issues.append(f"{ds}: {exc}")
+    try:
+        with tempfile.TemporaryFile(dir=MATRIX):
+            pass
+        if not runtime_only:
+            config = json.loads((MATRIX_MODEL_DIR/"config.json").read_text())
+            index = MATRIX_MODEL_DIR/"model.safetensors.index.json"
+            parts = (set(json.loads(index.read_text())["weight_map"].values())
+                     if index.exists() else {"model.safetensors"})
+            if not parts or not (MATRIX_MODEL_DIR/"tokenizer_config.json").is_file():
+                raise ValueError("Missing tokenizer configuration or empty shard index")
+            for name in parts:
+                if not (MATRIX_MODEL_DIR/name).stat().st_size:
+                    raise ValueError(f"Empty model file {name}")
+            if previous.get("tag") == tag and previous.get("shard_sizes"):
+                if any((MATRIX_MODEL_DIR/f).stat().st_size != size for f,size in previous["shard_sizes"].items()):
+                    raise ValueError("Transferred weights differ in size from the source")
+                if previous["model_config_hash"] != digest((MATRIX_MODEL_DIR/"config.json").read_text()):
+                    raise ValueError("The model configuration differs from the export source")
+            print("[MODEL FILES]",tag,MATRIX_MODEL_DIR,config.get("model_type"),len(parts),"shards",flush=True)
+    except Exception as exc:
+        issues.append(f"workspace/model: {exc}")
+    try:
+        import torch
+        device = torch.cuda if torch.cuda.is_available() else getattr(torch,"musa",None)
+        if not device or not device.is_available():
+            raise RuntimeError("No torch CUDA/HIP/MUSA device in this container")
+        info = dict(device=device.get_device_name(0), torch=torch.__version__,
+                    cuda=getattr(torch.version,"cuda",None),hip=getattr(torch.version,"hip",None),
+                    python=sys.version.split()[0], source=previous.get("revision"), dataset_names=list(DATASETS))
+        print("[DEVICE]",dumps(info),flush=True)
+    except Exception as exc:
+        issues.append(f"torch/device: {exc}")
+    try:
+        import numpy, transformers
+        from vllm import LLM, SamplingParams
+    except Exception as exc:
+        issues.append(f"inference runtime: {exc}")
+    if issues:
+        raise RuntimeError("Preflight failed: " + " | ".join(issues))
+    info["vllm"] = getattr(sys.modules.get("vllm"),"__version__","unknown")
+    save(MATRIX/tag/"platform.json",info)
+    if runtime_only:
+        print("[RUNTIME PASS] Data, device and imports. Weights not checked.",flush=True)
+    else:
+        print("[CHECK PASSED] Data, files and imports only",flush=True)
+
+
+def sothis_smoke(tag):
+    """Tiny synthetic capability check. Write no experimental predictions."""
+    from vllm import SamplingParams
+    llm = load_matrix_model(tag, smoke=True)
+    prompt = "Return just the number 1."
+    for n,seed in ((1,42),(8,42),(8,142)):
+        reply = llm.generate([prompt],SamplingParams(n=n,temperature=.7,max_tokens=4,seed=seed),
+                             use_tqdm=False)
+        if len(reply)!=1 or len(reply[0].outputs)!=n:
+            raise RuntimeError("Incomplete smoke batch")
+    scored = llm.generate([prompt], SamplingParams(temperature=0.,max_tokens=1,logprobs=20),
+                          use_tqdm=False)
+    if not scored[0].outputs[0].logprobs:
+        raise RuntimeError("Verifier logprobs unavailable")
+    if callable(getattr(llm,"beam_search",None)):
+        from vllm.sampling_params import BeamSearchParams
+        beams = base.beam_outputs(llm,[prompt],BeamSearchParams(beam_width=4,max_tokens=4,temperature=0.),4)
+    else:
+        beams = llm.generate([prompt],SamplingParams(n=1,best_of=4,use_beam_search=True,
+                             temperature=0.,max_tokens=4),use_tqdm=False)
+    if not beams or not beams[0].outputs or not beams[0].outputs[0].token_ids:
+        raise RuntimeError("No beam output")
+    print("[SMOKE PASS]",tag,"sampling, verifier logprobs, beam4",flush=True)
+
+
 def matrix_busy():
     for pid, argv in running():
         if pid == os.getpid() or "--matrix-status" in argv:
@@ -739,17 +970,18 @@ def matrix_targets():
                 yield ds, method, min(size,base.EXPECTED[ds])
 
 
-def load_matrix_model(tag):
+def load_matrix_model(tag, smoke=False):
     import vllm
-    model_dir = Path("/root/autodl-tmp/models") / MODELS[tag]
-    gpu = .78 if tag=="ds14b" else .60
+    model_dir = MATRIX_MODEL_DIR or Path("/root/autodl-tmp/models") / MODELS[tag]
+    gpu = MATRIX_GPU or (.78 if tag=="ds14b" else .60)
     print("[MATRIX LOAD]", tag, model_dir, "vllm",vllm.__version__,flush=True)
-    save(MATRIX/tag/"runtime.json",dict(tag=tag, model_dir=str(model_dir), vllm=vllm.__version__,
+    save(MATRIX/tag/("smoke_runtime.json" if smoke else "runtime.json"),
+         dict(tag=tag, site=MATRIX_SITE, datasets=DATASETS, model_dir=str(model_dir), vllm=vllm.__version__,
          max_model_len=4096, gpu_memory_utilization=gpu, batch_direct=8,
          runner_hash=digest(Path(__file__).read_text()), base_hash=digest(Path(base.__file__).read_text()),
          model_config_hash=digest((model_dir/"config.json").read_text())))
     return vllm.LLM(model=str(model_dir), tensor_parallel_size=1, max_model_len=4096,
-                    gpu_memory_utilization=gpu, dtype="auto", trust_remote_code=True, enforce_eager=True)
+                    gpu_memory_utilization=gpu, dtype="auto", trust_remote_code=MATRIX_SITE!="sothis", enforce_eager=True)
 
 
 def run_matrix(tag):
@@ -810,13 +1042,14 @@ def run_matrix(tag):
     save(MATRIX/tag/"failures.json",{"/".join(k):v for k,v in errors.items()})
     if not matrix_report(tag,final,errors,True):
         raise RuntimeError(f"Incomplete matrix. Inspect {MATRIX/tag/'status.json'}")
-    print("[FULL MATRIX COMPLETE]",tag,len(DATASETS)*len(METHODS),flush=True)
+    print("[FULL MATRIX COMPLETE]" if MATRIX_SITE=="all" else "[SCOPE COMPLETE]",
+          tag,MATRIX_SITE,len(DATASETS)*len(METHODS),flush=True)
 
 
 def queue_matrix(tag):
     MATRIX.mkdir(parents=True,exist_ok=True)
     ROOT.mkdir(parents=True,exist_ok=True)
-    with (MATRIX/"queue.lock").open("a") as queue, (ROOT/"gpu.lock").open("a") as gpu:
+    with (Path("outputs/acl_matrix_v2")/"queue.lock").open("a") as queue, (ROOT/"gpu.lock").open("a") as gpu:
         try:
             fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -842,14 +1075,40 @@ def queue_matrix(tag):
 
 def run(args):
     tag = args.tag
-    if getattr(args,"independent_matrix",False) or getattr(args,"matrix_status",False):
+    if getattr(args, "export_sothis", None):
+        return export_sothis(tag, args.export_sothis)
+    if getattr(args,"replace_waiter",None) is not None:
+        if args.scope != "autodl-rest" or not args.independent_matrix:
+            raise ValueError("Replacing a blocked waiter requires --scope autodl-rest --independent-matrix")
+    if any(getattr(args,key,False) for key in ("independent_matrix","matrix_status","probe_runtime","check_platform","smoke")):
         if args.replace_pid is not None or args.replace_engine_pid is not None or args.ds14b_pilot or args.limit is not None:
-            raise ValueError("The full matrix has no pilot limits or signal options")
-        if args.matrix_status:
-            _, cells, errors = matrix_inventory(tag)
-            matrix_report(tag,cells,errors)
-            return
-        return queue_matrix(tag)
+            raise ValueError("The matrix has no pilot limits or signal options")
+        with matrix_scope(args):
+            if args.matrix_status:
+                _, cells, errors = matrix_inventory(tag)
+                matrix_report(tag,cells,errors)
+                return
+            if args.scope == "sothis":
+                os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD","spawn")
+                os.environ.setdefault("HF_HUB_OFFLINE","1")
+                MATRIX.mkdir(parents=True,exist_ok=True)
+                with sothis_locks(tag):
+                    check_sothis(tag, runtime_only=args.probe_runtime)
+                    if args.probe_runtime or args.check_platform:
+                        return
+                    if args.smoke:
+                        return sothis_smoke(tag)
+                    return run_matrix(tag)
+            if args.probe_runtime or args.check_platform or args.smoke:
+                raise ValueError("Platform checks require --scope sothis")
+            if args.replace_waiter is not None:
+                for ds in LOCAL_REST:
+                    select(base.load_dataset_rows(ds),ds,0)
+                checked_waiter(tag,args.replace_waiter)
+            return queue_matrix(tag)
+    if getattr(args,"scope","all") != "all" or any(getattr(args,k,None) is not None for k in
+                                                     ("model_path","datasets","gpu_memory_utilization")):
+        raise ValueError("Select --independent-matrix, --matrix-status, --probe-runtime, --check-platform or --smoke")
     tagdir = ROOT / tag
     tagdir.mkdir(parents=True, exist_ok=True)
     with (ROOT / "gpu.lock").open("a") as lock:
@@ -967,8 +1226,17 @@ if __name__ == "__main__":
     parser.add_argument("--replace-pid", type=int, help="TERM only the verified original full matrix PID")
     parser.add_argument("--replace-engine-pid", type=int,
                         help="also retire this verified EngineCore (TERM then KILL after 12s)")
+    parser.add_argument("--replace-waiter",type=int,help="explicitly replace an old blocked queue, never an active job")
+    parser.add_argument("--scope", choices=["all","sothis","autodl-rest"],default="all")
+    parser.add_argument("--model-path",help="local model directory on SothisAI")
+    parser.add_argument("--gpu-memory-utilization",type=float)
+    parser.add_argument("--datasets",nargs="+",choices=SOTHIS,help="optional SothisAI job subset")
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--independent-matrix",action="store_true",help="queue all seven datasets and five independent baselines")
+    action.add_argument("--export-sothis",metavar="ZIP",help="create a new transfer archive without model weights")
+    action.add_argument("--probe-runtime",action="store_true",help="test data, device and libraries before uploading weights")
+    action.add_argument("--check-platform",action="store_true",help="check SothisAI data, model files and runtime")
+    action.add_argument("--smoke",action="store_true",help="synthetic SothisAI GPU capability test")
+    action.add_argument("--independent-matrix",action="store_true",help="run the selected matrix of five independent baselines")
     action.add_argument("--matrix-status",action="store_true",help="inspect independent predictions and metrics without GPU or writes")
     action.add_argument("--replay", action="store_true", help="read existing checkpoints without GPU")
     action.add_argument("--inventory", action="store_true", help="summarize old outputs only")
