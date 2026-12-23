@@ -231,7 +231,15 @@ def main() -> None:
     parser.add_argument(
         "--dataset",
         required=True,
-        choices=["gsm8k", "strategyqa", "hotpotqa"],
+        choices=[
+            "gsm8k",
+            "strategyqa",
+            "hotpotqa",
+            "svamp",
+            "asdiv",
+            "math500",
+            "mathqa"
+        ],
     )
     parser.add_argument(
     "--feature_set",

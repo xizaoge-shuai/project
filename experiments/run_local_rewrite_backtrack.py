@@ -370,15 +370,43 @@ def choose_first_trigger_row(
     rows: List[Dict[str, Any]],
     tau_trigger: float,
     require_repairable: bool = True,
+    missing_repairable_policy: str = "allow",
+    repair_prob_threshold: float = 0.5,
     min_trigger_progress: float = 0.0,
+    min_trigger_units: int = 1,
 ) -> Optional[Dict[str, Any]]:
     rows = sort_prediction_rows(rows)
     for r in rows:
         prob = safe_float(r.get("success_prob", r.get("score", 1.0)), 1.0)
-        repairable = safe_int(r.get("repairable", 1), 1)
+        # Prefer continuous repair probability so --repair_prob_threshold really works.
+        # The binary "repairable" field may have been precomputed with another threshold.
+        if "repair_prob" in r:
+            repairable = int(safe_float(r.get("repair_prob", 0.0), 0.0) >= repair_prob_threshold)
+        elif "repairable_prob" in r:
+            repairable = int(safe_float(r.get("repairable_prob", 0.0), 0.0) >= repair_prob_threshold)
+        elif "repairable" in r:
+            repairable = safe_int(r.get("repairable", 0), 0)
+        else:
+            if not require_repairable:
+                repairable = 1
+            elif missing_repairable_policy == "allow":
+                repairable = 1
+            elif missing_repairable_policy == "block":
+                repairable = 0
+            elif missing_repairable_policy == "error":
+                raise ValueError(
+                    "require_repairable=1 but prediction row has no "
+                    "repairable/repair_prob/repairable_prob field. "
+                    "Use --require_repairable 0 for success-only experiments."
+                )
+            else:
+                raise ValueError(f"Unknown missing_repairable_policy={missing_repairable_policy}")
         progress = safe_float(r.get("prefix_progress", 1.0), 1.0)
 
         if progress < min_trigger_progress:
+            continue
+        units = safe_int(r.get('prefix_num_units', r.get('trigger_idx', 0)), 0)
+        if units < min_trigger_units:
             continue
 
         if prob < tau_trigger:
@@ -401,16 +429,27 @@ def main() -> None:
     parser.add_argument("--trajectories", required=True, help="trajectory bank jsonl")
     parser.add_argument("--generator_config", required=True)
     parser.add_argument(
-        "--dataset", default="gsm8k", choices=["gsm8k", "strategyqa", "hotpotqa"]
+        "--dataset", default="gsm8k", choices=[
+            "gsm8k",
+            "strategyqa",
+            "hotpotqa",
+            "svamp",
+            "asdiv",
+            "math500",
+            "mathqa"
+        ]
     )
     parser.add_argument("--tau_trigger", type=float, default=0.48)
     parser.add_argument("--rewrite_window", type=int, default=1)
     parser.add_argument("--max_new_tokens", type=int, default=96)
     parser.add_argument("--require_repairable", type=int, default=1)
+    parser.add_argument("--missing_repairable_policy", choices=["allow", "block", "error"], default="allow")
+    parser.add_argument("--repair_prob_threshold", type=float, default=0.5)
     parser.add_argument("--max_cases", type=int, default=-1, help="debug only")
     parser.add_argument("--out_json", required=True)
     parser.add_argument("--out_jsonl", required=True)
     parser.add_argument("--min_trigger_progress", type=float, default=0.0)
+    parser.add_argument("--min_trigger_units", type=int, default=1)
     args = parser.parse_args()
 
     pred_rows = read_jsonl(args.predictions)
@@ -489,7 +528,10 @@ def main() -> None:
             rows=rows,
             tau_trigger=args.tau_trigger,
             require_repairable=bool(args.require_repairable),
+            missing_repairable_policy=args.missing_repairable_policy,
+            repair_prob_threshold=args.repair_prob_threshold,
             min_trigger_progress=args.min_trigger_progress,
+            min_trigger_units=args.min_trigger_units,
         )
 
         if trigger_row is None:
@@ -670,6 +712,8 @@ def main() -> None:
                 "preserved_good": preserved_good,
                 "harmed_good": harmed_good,
                 "trigger_prob": trigger_prob,
+                "repair_prob": trigger_row.get("repair_prob", None),
+                "repairable": trigger_row.get("repairable", None),
                 "trigger_progress": trigger_progress,
                 "error_type": error_type,
                 "prefix_text": prefix_text,
@@ -681,7 +725,7 @@ def main() -> None:
                 "repaired_final_answer": repaired_final_answer,
                 "gold_answer": gold_answer,
                 "extra_repair_tokens": extra_tokens,
-                "generator_latency": gen_out.get("latency", None),
+                "generator_latency": (locals().get("gen_out", {}).get("latency", None) if isinstance(locals().get("gen_out", {}), dict) else None),
                 "repair_decision": decision,
                 "safe_reason": safe_reason,
                 "trigger_idx": trigger_idx,
